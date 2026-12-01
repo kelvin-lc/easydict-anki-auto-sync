@@ -27,13 +27,22 @@ PROFILE = os.environ.get('EASYDICT_ANKI_PROFILE', 'User 1')
 POLL_SECONDS = int(os.environ.get('EASYDICT_ANKI_POLL_SECONDS', '300'))
 VOICE = os.environ.get('EASYDICT_ANKI_VOICE', 'Samantha')
 FFMPEG = os.environ.get('EASYDICT_ANKI_FFMPEG') or shutil.which('ffmpeg')
+# Optional premade list deck (e.g. Oxford 3000) whose notes have a Word field.
+WORDLIST_DECK = os.environ.get('EASYDICT_ANKI_WORDLIST_DECK', '')
 if POLL_SECONDS < 60:
     raise ValueError('EASYDICT_ANKI_POLL_SECONDS must be at least 60')
 RICH_FIELDS = ['Phonetic', 'Definition', 'Forms', 'Examples', 'Related', 'Source', 'Audio',
-               'Family', 'Roots', 'Mnemonic']
+               'Family', 'Roots', 'Mnemonic', 'Listen']
 WORD = re.compile(r"[a-z]+(?:[-'][a-z]+)*")
+# Ranks 1..10000 from wordfreq; see THIRD_PARTY.md.
+FREQUENCY_FILE = pathlib.Path(__file__).with_name('word_frequency.txt')
+CORE_RANK, COMMON_RANK = 5000, 10000
+TIER_TAGS = 'freq-core freq-common freq-rare relookup wordlist'
+MATURE_DAYS = 21
+RELOOKUP_SECONDS = 3600
+APPLE_EPOCH = 978307200  # Easydict timestamps count seconds from 2001-01-01.
 # Bump when CSS or templates change; existing note types are refreshed once.
-STYLE_VERSION = 'easydict-card-v3'
+STYLE_VERSION = 'easydict-card-v4'
 CSS = '''/* ''' + STYLE_VERSION + ''' */
 .card {
   --paper: #faf9f6;
@@ -63,6 +72,7 @@ CSS = '''/* ''' + STYLE_VERSION + ''' */
 }
 .phonetic { color: var(--muted); font-size: 14px; line-height: 1.6; }
 .phonetic span { display: inline-block; margin-right: 16px; }
+.prompt { color: var(--muted); font-size: 15px; margin: 24px 0 8px; }
 #answer { border: 0; border-top: 1px solid var(--rule); margin: 14px 0 10px; }
 .sense { margin: 4px 0; }
 .pos { display: inline-block; font-size: 14px; color: var(--accent); font-style: italic; margin-right: 8px; }
@@ -105,7 +115,7 @@ a:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outli
 }
 '''
 FRONT = '<div class="entry"><div class="word">{{Word}} {{Audio}}</div>{{#Phonetic}}<div class="phonetic">{{Phonetic}}</div>{{/Phonetic}}</div>'
-BACK = '''{{FrontSide}}<div class="entry"><hr id="answer">
+DETAILS = '''<div class="entry"><hr id="answer">
 {{#Definition}}<div class="definitions">{{Definition}}</div>{{/Definition}}
 {{^Definition}}<div class="definitions">{{Meaning}}</div>{{/Definition}}
 {{#Roots}}<div class="memory"><div><span class="label">词根</span>{{Roots}}</div>{{#Mnemonic}}<div><span class="label">助记</span>{{Mnemonic}}</div>{{/Mnemonic}}</div>{{/Roots}}
@@ -114,6 +124,43 @@ BACK = '''{{FrontSide}}<div class="entry"><hr id="answer">
 {{#Family}}<details class="extra" open><summary>同根词</summary><div class="family">{{Family}}</div></details>{{/Family}}
 {{#Related}}<details class="extra" open><summary>近义词</summary><div class="related">{{Related}}</div></details>{{/Related}}
 {{#Source}}<div class="source">{{Source}}</div>{{/Source}}</div>'''
+BACK = '{{FrontSide}}' + DETAILS
+# Generated only for notes whose Listen field holds audio (core-frequency words).
+LISTEN_FRONT = '{{#Listen}}<div class="entry"><div class="prompt">听音，回想词义</div>{{Listen}}</div>{{/Listen}}'
+LISTEN_BACK = FRONT + DETAILS
+TEMPLATES = {'英文 → 中文': {'Front': FRONT, 'Back': BACK},
+             '听音 → 中文': {'Front': LISTEN_FRONT, 'Back': LISTEN_BACK}}
+
+
+def load_ranks(path):
+    try:
+        words = path.read_text(encoding='utf-8').split()
+    except OSError:
+        return {}
+    return {word: rank for rank, word in enumerate(words, 1)}
+
+
+RANKS = load_ranks(FREQUENCY_FILE)
+
+
+def stems(word):
+    """The word plus plausible uninflected forms: studies→study, stopped→stop."""
+    found = {word}
+    for suffix, replacement in (("'s", ''), ('ies', 'y'), ('es', ''), ('s', ''), ('ied', 'y'),
+                                ('ed', ''), ('ed', 'e'), ('ing', ''), ('ing', 'e')):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 2:
+            stem = word[:-len(suffix)] + replacement
+            found.add(stem)
+            if not replacement and len(stem) > 2 and stem[-1] == stem[-2]:
+                found.add(stem[:-1])
+    return found
+
+
+def tier(word):
+    rank = min((RANKS[s] for s in stems(word) if s in RANKS), default=None)
+    if rank is None or rank > COMMON_RANK:
+        return 'rare'
+    return 'core' if rank <= CORE_RANK else 'common'
 
 
 def fetch_json(service, request, timeout):
@@ -190,7 +237,11 @@ def setup_model(call= None):
         if name not in names:
             call('modelFieldAdd', modelName=MODEL, fieldName=name)
     call('updateModelStyling', model={'name': MODEL, 'css': CSS})
-    call('updateModelTemplates', model={'name': MODEL, 'templates': {'英文 → 中文': {'Front': FRONT, 'Back': BACK}}})
+    existing = call('modelTemplates', modelName=MODEL) or {}
+    for name, sides in TEMPLATES.items():
+        if name not in existing:
+            call('modelTemplateAdd', modelName=MODEL, template={'Name': name, **sides})
+    call('updateModelTemplates', model={'name': MODEL, 'templates': TEMPLATES})
 
 
 def enrich(db, now, call=None, fetch=dictionary_fields):
@@ -284,14 +335,14 @@ def merge(db, call, word, note_id, lemma):
         # The lemma already has a card: drop the duplicate inflected card.
         call('deleteNotes', notes=[note_id])
     else:
-        call('updateNoteFields', note={'id': note_id, 'fields': {'Word': lemma, 'Audio': ''}})
+        call('updateNoteFields', note={'id': note_id, 'fields': {'Word': lemma, 'Audio': '', 'Listen': ''}})
         target = note_id
     if known:
         db.execute('DELETE FROM words WHERE word=?', (word,))
         db.execute('UPDATE words SET note_id=? WHERE word=?', (target, lemma))
     else:
         db.execute('UPDATE words SET word=?, note_id=?, rich_json=NULL, enriched=0, retry_at=0, '
-                   'audio_done=0, audio_retry_at=0, llm_done=0, llm_retry_at=0 WHERE word=?',
+                   'audio_done=0, audio_retry_at=0, llm_done=0, llm_retry_at=0, tiered=0, tier_retry_at=0 WHERE word=?',
                    (lemma, target, word))
     logging.info('Merged %s into %s', word, lemma)
 
@@ -360,7 +411,10 @@ def attach_audio(db, now, call=None, generate=make_audio):
                     filename = call('storeMediaFile', filename=path.name, path=str(path))
                     if not filename or any(c in filename for c in '[]\r\n'):
                         raise ValueError('Invalid stored media filename')
-                    call('updateNoteFields', note={'id': note_id, 'fields': {'Audio': f'[sound:{filename}]'}})
+                    fields = {'Audio': f'[sound:{filename}]'}
+                    if tier(word) == 'core':
+                        fields['Listen'] = fields['Audio']
+                    call('updateNoteFields', note={'id': note_id, 'fields': fields})
             db.execute('UPDATE words SET audio_done=1 WHERE word=?', (word,))
         except AnkiUnavailable:
             raise
@@ -370,13 +424,60 @@ def attach_audio(db, now, call=None, generate=make_audio):
         db.commit()
 
 
+def wordlist_notes(call, word):
+    if not WORDLIST_DECK:
+        return []
+    return call('findNotes', query=f'deck:"{WORDLIST_DECK}" "Word:{word}"') or []
+
+
+def classify(db, now, call=None):
+    """Tag by frequency; park rare words until looked up again; keep one card per word."""
+    call = call or api
+    rows = db.execute('SELECT word,note_id,lookups FROM words WHERE note_id IS NOT NULL AND tiered=0 AND tier_retry_at<=? LIMIT 20', (now,)).fetchall()
+    for word, note_id, lookups in rows:
+        try:
+            notes = call('notesInfo', notes=[note_id])
+            if notes and notes[0] and notes[0].get('fields'):
+                info, level, relooked = notes[0], tier(word), lookups >= 2
+                listed = wordlist_notes(call, word)
+                if listed and level == 'rare':
+                    level = 'common'  # The curated list vouches for it.
+                call('removeTags', notes=[note_id], tags=TIER_TAGS)
+                call('addTags', notes=[note_id], tags='freq-' + level + (' relookup' if relooked else '')
+                     + (' wordlist' if listed else ''))
+                cards = info.get('cards') or []
+                if level == 'rare' and cards:
+                    if relooked:
+                        call('unsuspend', cards=cards)
+                    elif not any(card.get('interval', 0) >= MATURE_DAYS for card in call('cardsInfo', cards=cards)):
+                        call('suspend', cards=cards)
+                elif 'freq-rare' in info.get('tags', []) and cards:
+                    call('unsuspend', cards=cards)
+                if listed:
+                    # This card has the lookup context and roots; retire the list's copy.
+                    call('addTags', notes=listed, tags='in-easydict')
+                    call('suspend', cards=call('findCards', query='nid:' + ','.join(map(str, listed))))
+                value = lambda name: info['fields'].get(name, {}).get('value', '')
+                if level == 'core' and value('Audio') and value('Listen') != value('Audio'):
+                    call('updateNoteFields', note={'id': note_id, 'fields': {'Listen': value('Audio')}})
+            db.execute('UPDATE words SET tiered=1 WHERE word=?', (word,))
+        except AnkiUnavailable:
+            raise
+        except Exception as exc:
+            db.execute('UPDATE words SET tier_retry_at=? WHERE word=?', (now + 3600, word))
+            logging.warning('Frequency tier deferred for note %s: %s', note_id, exc)
+        db.commit()
+
+
 def connect(path):
     db = sqlite3.connect(path)
     db.execute('CREATE TABLE IF NOT EXISTS words (word TEXT PRIMARY KEY, meaning TEXT NOT NULL, seen REAL NOT NULL, note_id INTEGER)')
     columns = {row[1] for row in db.execute('PRAGMA table_info(words)')}
-    for name, definition in [('rich_json', 'TEXT'), ('enriched', 'INTEGER NOT NULL DEFAULT 0'), ('retry_at', 'REAL NOT NULL DEFAULT 0'), ('audio_done', 'INTEGER NOT NULL DEFAULT 0'), ('audio_retry_at', 'REAL NOT NULL DEFAULT 0'), ('llm_done', 'INTEGER NOT NULL DEFAULT 0'), ('llm_retry_at', 'REAL NOT NULL DEFAULT 0')]:
+    for name, definition in [('rich_json', 'TEXT'), ('enriched', 'INTEGER NOT NULL DEFAULT 0'), ('retry_at', 'REAL NOT NULL DEFAULT 0'), ('audio_done', 'INTEGER NOT NULL DEFAULT 0'), ('audio_retry_at', 'REAL NOT NULL DEFAULT 0'), ('llm_done', 'INTEGER NOT NULL DEFAULT 0'), ('llm_retry_at', 'REAL NOT NULL DEFAULT 0'), ('looked', 'REAL'), ('lookups', 'INTEGER NOT NULL DEFAULT 1'), ('tiered', 'INTEGER NOT NULL DEFAULT 0'), ('tier_retry_at', 'REAL NOT NULL DEFAULT 0')]:
         if name not in columns:
             db.execute(f'ALTER TABLE words ADD COLUMN {name} {definition}')
+    # Rows from before lookup tracking: their import time stands in for the last lookup.
+    db.execute('UPDATE words SET looked=seen WHERE looked IS NULL')
     db.execute('CREATE TABLE IF NOT EXISTS aliases (word TEXT PRIMARY KEY, lemma TEXT NOT NULL)')
     if db.execute('PRAGMA user_version').fetchone()[0] < 3:
         # Bump when render_dictionary output changes; cached entries are refetched once.
@@ -405,20 +506,35 @@ def read_history():
     return records
 
 
+def lookup_time(record):
+    try:
+        return float(record['timestamp']) + APPLE_EPOCH
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def collect(db, records, now):
-    for record in records:
+    # Easydict keeps one entry per query and refreshes its timestamp, so a newer
+    # timestamp than the last counted lookup (by over an hour) is a repeat lookup.
+    for record in sorted(records, key=lambda r: lookup_time(r) or 0):
         word = record.get('queryText', '').strip().replace('’', "'").lower()
         if record.get('queryFromLanguage') != 'English' or not WORD.fullmatch(word):
             continue
-        if db.execute('SELECT 1 FROM aliases WHERE word=?', (word,)).fetchone():
-            continue
+        at = lookup_time(record)
+        alias = db.execute('SELECT lemma FROM aliases WHERE word=?', (word,)).fetchone()
+        word = alias[0] if alias else word
         meaning = (record.get('translatedResult') or '').strip()
         if not re.search(r'[\u3400-\u9fff]', meaning):
             meaning = ''
-        old = db.execute('SELECT meaning FROM words WHERE word=?', (word,)).fetchone()
+        old = db.execute('SELECT meaning, looked FROM words WHERE word=?', (word,)).fetchone()
         if old is None:
-            db.execute('INSERT INTO words (word,meaning,seen,note_id) VALUES (?, ?, ?, NULL)', (word, meaning, now))
-        elif meaning and not old[0]:
+            if not alias:
+                db.execute('INSERT INTO words (word,meaning,seen,note_id,looked) VALUES (?, ?, ?, NULL, ?)',
+                           (word, meaning, now, at or now))
+            continue
+        if at and at > (old[1] or 0) + RELOOKUP_SECONDS:
+            db.execute('UPDATE words SET looked=?, lookups=lookups+1, tiered=0, tier_retry_at=0 WHERE word=?', (at, word))
+        if meaning and not old[0] and not alias:
             db.execute('UPDATE words SET meaning=?, seen=? WHERE word=?', (meaning, now, word))
     db.commit()
 
@@ -462,11 +578,14 @@ def sync(db, now, call=api, config=llm_config):
     report('LLM settings', None if config else
            'Memory hints disabled: Easydict DeepSeek settings (EZDeepSeekEndPointKey, '
            'EZDeepSeekAPIKey, EZDeepSeekModelKey) not found and EASYDICT_ANKI_LLM_* not set')
+    report('Word frequency list', None if RANKS else
+           f'Frequency tiers disabled: {FREQUENCY_FILE} missing or empty; rerun python3 install.py')
     pending = db.execute('SELECT word, meaning FROM words WHERE note_id IS NULL AND meaning != ? AND seen <= ?', ('', now - 15)).fetchall()
     needs_enrichment = db.execute('SELECT 1 FROM words WHERE note_id IS NOT NULL AND enriched=0 AND retry_at<=? LIMIT 1', (now,)).fetchone()
     needs_audio = db.execute('SELECT 1 FROM words WHERE note_id IS NOT NULL AND audio_done=0 AND audio_retry_at<=? LIMIT 1', (now,)).fetchone()
     needs_memory = config and db.execute('SELECT 1 FROM words WHERE note_id IS NOT NULL AND llm_done=0 AND llm_retry_at<=? LIMIT 1', (now,)).fetchone()
-    if not pending and not needs_enrichment and not needs_audio and not needs_memory:
+    needs_tier = RANKS and db.execute('SELECT 1 FROM words WHERE note_id IS NOT NULL AND tiered=0 AND tier_retry_at<=? LIMIT 1', (now,)).fetchone()
+    if not pending and not needs_enrichment and not needs_audio and not needs_memory and not needs_tier:
         return 0
     if call('getActiveProfile') != PROFILE:
         raise RuntimeError(f'Waiting for Anki profile {PROFILE}')
@@ -497,12 +616,14 @@ def sync(db, now, call=api, config=llm_config):
     # Each batch remains sequential; failed items get a retry time and leave it.
     while db.execute("""SELECT 1 FROM words WHERE note_id IS NOT NULL AND
             ((audio_done=0 AND audio_retry_at<=?) OR (enriched=0 AND retry_at<=?)
-             OR (? AND llm_done=0 AND llm_retry_at<=?))
-            LIMIT 1""", (now, now, bool(config), now)).fetchone():
+             OR (? AND llm_done=0 AND llm_retry_at<=?) OR (? AND tiered=0 AND tier_retry_at<=?))
+            LIMIT 1""", (now, now, bool(config), now, bool(RANKS), now)).fetchone():
         attach_audio(db, now, call)
         enrich(db, now, call)
         if config:
             memorize(db, now, config, call)
+        if RANKS:
+            classify(db, now, call)
         time.sleep(0.3)
     return count
 

@@ -24,6 +24,7 @@ class SyncTests(unittest.TestCase):
             sync.collect(db, records, 100)
             self.assertEqual(db.execute('SELECT word,meaning FROM words').fetchall(), [('gas', '气体')])
 
+    @patch.object(sync, 'RANKS', {})
     def test_audio_retries_then_attaches_once(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory)
@@ -154,9 +155,9 @@ class MemoryTests(unittest.TestCase):
                 if action == 'findNotes':
                     return []
             sync.memorize(db, 100, {}, anki, lambda *a: dict(lemma='reserve', Roots='r', Mnemonic='m'))
-            self.assertIn(('updateNoteFields', {'note': {'id': 5, 'fields': {'Word': 'reserve', 'Audio': ''}}}), calls)
-            self.assertEqual(db.execute('SELECT word,note_id,enriched,audio_done,llm_done FROM words').fetchall(),
-                             [('reserve', 5, 0, 0, 0)])
+            self.assertIn(('updateNoteFields', {'note': {'id': 5, 'fields': {'Word': 'reserve', 'Audio': '', 'Listen': ''}}}), calls)
+            self.assertEqual(db.execute('SELECT word,note_id,enriched,audio_done,llm_done,tiered FROM words').fetchall(),
+                             [('reserve', 5, 0, 0, 0, 0)])
             sync.collect(db, [{'queryText': 'reserving', 'queryFromLanguage': 'English', 'translatedResult': '保留'}], 200)
             self.assertEqual(db.execute('SELECT count(*) FROM words').fetchone(), (1,))
 
@@ -193,6 +194,177 @@ class MemoryTests(unittest.TestCase):
         self.assertIn('ritually <span class="translation">仪式上地</span>', family)
         self.assertNotIn('依据', family)
 
+
+
+APPLE_EPOCH = 978307200
+RANKS = {'study': 50, 'stop': 100, 'assumption': 6000, 'gas': 3000, 'breach': 8000}
+
+
+def looked_up(word, unix_time):
+    return {'queryText': word, 'queryFromLanguage': 'English', 'translatedResult': '释义',
+            'timestamp': unix_time - APPLE_EPOCH}
+
+
+def note(note_id, audio='', listen='', cards=(1,)):
+    return {'noteId': note_id, 'cards': list(cards),
+            'fields': {'Audio': {'value': audio}, 'Listen': {'value': listen}}}
+
+
+@patch.object(sync, 'RANKS', RANKS)
+class TierTests(unittest.TestCase):
+    def test_tier_uses_the_most_common_inflection_stem(self):
+        self.assertEqual(sync.tier('studies'), 'core')
+        self.assertEqual(sync.tier('stopped'), 'core')
+        self.assertEqual(sync.tier('assumptions'), 'common')
+        self.assertEqual(sync.tier('breaching'), 'common')
+        self.assertEqual(sync.tier('backprop'), 'rare')
+
+    def test_relookup_counts_after_an_hour_and_through_aliases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = sync.connect(pathlib.Path(directory) / 'queue.sqlite3')
+            db.execute("INSERT INTO aliases VALUES ('reserving','reserve')")
+            # History is newest-first; case variants are separate records.
+            sync.collect(db, [looked_up('Backprop', 10_000), looked_up('backprop', 5_000),
+                              looked_up('reserve', 5_000)], 10_100)
+            sync.collect(db, [looked_up('backprop', 10_000)], 10_400)
+            sync.collect(db, [looked_up('backprop', 10_500), looked_up('reserving', 9_000)], 10_600)
+            db.execute('UPDATE words SET tiered=1')
+            sync.collect(db, [looked_up('backprop', 10_500)], 10_700)
+            self.assertEqual(db.execute('SELECT word,lookups,tiered FROM words ORDER BY word').fetchall(),
+                             [('backprop', 2, 1), ('reserve', 2, 1)])
+            sync.collect(db, [looked_up('backprop', 20_000)], 20_100)
+            self.assertEqual(db.execute("SELECT lookups,tiered FROM words WHERE word='backprop'").fetchone(), (3, 0))
+
+    def test_existing_rows_use_their_import_time_as_last_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'queue.sqlite3'
+            db = sqlite3.connect(path)
+            db.execute('CREATE TABLE words(word TEXT PRIMARY KEY, meaning TEXT NOT NULL, seen REAL NOT NULL, note_id INTEGER)')
+            db.execute("INSERT INTO words VALUES ('gas','气体',5000,1)")
+            db.commit()
+            db.close()
+            db = sync.connect(path)
+            sync.collect(db, [looked_up('gas', 4_900)], 10_000)
+            self.assertEqual(db.execute('SELECT looked,lookups,tiered FROM words').fetchone(), (5000, 1, 0))
+            sync.collect(db, [looked_up('gas', 9_000)], 10_000)
+            self.assertEqual(db.execute('SELECT lookups FROM words').fetchone(), (2,))
+
+    def classify(self, word, lookups=1, interval=0, info=None, listed=()):
+        with tempfile.TemporaryDirectory() as directory:
+            db = queue(directory, (word, '释义', 7))
+            db.execute('UPDATE words SET lookups=?', (lookups,))
+            calls = []
+            def anki(action, **params):
+                calls.append((action, params))
+                if action == 'notesInfo':
+                    return [info or note(7)]
+                if action == 'cardsInfo':
+                    return [{'cardId': 1, 'interval': interval}]
+                if action == 'findNotes':
+                    return list(listed)
+                if action == 'findCards':
+                    return [n * 10 for n in listed]
+            sync.classify(db, 100, anki)
+            self.assertEqual(db.execute('SELECT tiered FROM words').fetchone(), (1,))
+            return [c for c in calls if c[0] not in ('notesInfo', 'cardsInfo')]
+
+    def test_rare_new_card_is_suspended_and_tagged(self):
+        self.assertEqual(self.classify('backprop'), [
+            ('removeTags', {'notes': [7], 'tags': 'freq-core freq-common freq-rare relookup wordlist'}),
+            ('addTags', {'notes': [7], 'tags': 'freq-rare'}),
+            ('suspend', {'cards': [1]})])
+
+    def test_mature_rare_card_keeps_being_reviewed(self):
+        self.assertNotIn('suspend', [c[0] for c in self.classify('backprop', interval=21)])
+
+    def test_relooked_rare_card_is_reactivated(self):
+        calls = self.classify('backprop', lookups=2)
+        self.assertIn(('addTags', {'notes': [7], 'tags': 'freq-rare relookup'}), calls)
+        self.assertIn(('unsuspend', {'cards': [1]}), calls)
+
+    def test_core_card_gets_a_listening_card_from_its_audio(self):
+        calls = self.classify('gas', info=note(7, audio='[sound:gas.mp3]'))
+        self.assertIn(('updateNoteFields', {'note': {'id': 7, 'fields': {'Listen': '[sound:gas.mp3]'}}}), calls)
+        self.assertNotIn('suspend', [c[0] for c in calls])
+        common = self.classify('breach', info=note(7, audio='[sound:b.mp3]'))
+        self.assertEqual([c[0] for c in common], ['removeTags', 'addTags'])
+
+    @patch.object(sync, 'WORDLIST_DECK', '英语::Oxford 3000')
+    def test_word_in_wordlist_keeps_this_card_and_suspends_the_list_copy(self):
+        calls = self.classify('backprop', listed=[55])
+        self.assertEqual(calls, [
+            ('findNotes', {'query': 'deck:"英语::Oxford 3000" "Word:backprop"'}),
+            ('removeTags', {'notes': [7], 'tags': 'freq-core freq-common freq-rare relookup wordlist'}),
+            ('addTags', {'notes': [7], 'tags': 'freq-common wordlist'}),
+            ('addTags', {'notes': [55], 'tags': 'in-easydict'}),
+            ('findCards', {'query': 'nid:55'}),
+            ('suspend', {'cards': [550]})])
+
+    def test_card_leaving_the_rare_tier_is_unsuspended(self):
+        info = note(7)
+        info['tags'] = ['freq-rare']
+        self.assertIn(('unsuspend', {'cards': [1]}), self.classify('breach', info=info))
+        self.assertNotIn('unsuspend', [c[0] for c in self.classify('breach')])
+
+    def test_classify_failure_retries_later(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = queue(directory, ('gas', '气体', 7))
+            def anki(action, **params):
+                if action == 'notesInfo':
+                    return [note(7)]
+                raise RuntimeError('collection busy')
+            sync.classify(db, 100, anki)
+            self.assertEqual(db.execute('SELECT tiered,tier_retry_at FROM words').fetchone(), (0, 3700))
+
+    def test_new_audio_also_fills_listening_field_for_core_words_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = sync.connect(pathlib.Path(directory) / 'queue.sqlite3')
+            db.executemany('INSERT INTO words(word,meaning,seen,note_id) VALUES (?,?,1,?)',
+                           [('gas', '气体', 1), ('breach', '违反', 2)])
+            db.commit()
+            updates = []
+            def anki(action, **params):
+                if action == 'notesInfo':
+                    return [note(params['notes'][0])]
+                if action == 'storeMediaFile':
+                    return params['filename']
+                if action == 'updateNoteFields':
+                    updates.append(params['note'])
+            sync.attach_audio(db, 100, anki, lambda word: pathlib.Path(word + '.mp3'))
+            self.assertEqual(updates, [
+                {'id': 1, 'fields': {'Audio': '[sound:gas.mp3]', 'Listen': '[sound:gas.mp3]'}},
+                {'id': 2, 'fields': {'Audio': '[sound:breach.mp3]'}}])
+
+    def test_model_gains_listening_template_once(self):
+        calls = []
+        templates = {'英文 → 中文': {}}
+        def anki(action, **params):
+            calls.append(action)
+            if action == 'modelFieldNames':
+                return sync.RICH_FIELDS
+            if action == 'modelTemplates':
+                return templates
+        sync.setup_model(anki)
+        self.assertEqual(calls.count('modelTemplateAdd'), 1)
+        templates['听音 → 中文'] = {}
+        sync.setup_model(anki)
+        self.assertEqual(calls.count('modelTemplateAdd'), 1)
+        self.assertIn('{{#Listen}}', sync.LISTEN_FRONT)
+
+    def test_missing_frequency_list_disables_tiering_with_a_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(sync.load_ranks(pathlib.Path(directory) / 'missing.txt'), {})
+            db = queue(directory, ('gas', '气体', 7))
+            def anki(action, **params):
+                if action == 'getActiveProfile': return sync.PROFILE
+                if action == 'modelNames': return [sync.MODEL]
+                if action == 'modelFieldNames': return sync.RICH_FIELDS
+                if action == 'modelStyling': return {'css': sync.STYLE_VERSION}
+                raise AssertionError(action)
+            sync._reported.clear()
+            with patch.object(sync, 'RANKS', {}), self.assertLogs(level='WARNING') as logs:
+                sync.sync(db, 100, anki, config=lambda: None)
+            self.assertTrue(any('word_frequency.txt' in line for line in logs.output))
 
 
 class DependencyLogTests(unittest.TestCase):

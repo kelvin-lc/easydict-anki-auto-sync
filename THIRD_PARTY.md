@@ -18,3 +18,12 @@ It is not an official Easydict release or official card theme.
 Dictionary definitions, phonetics, and examples are retrieved from Youdao;
 their content is not covered by the source-code license. Cards link to the
 dictionary source. This implementation does not copy full dictionary pages.
+
+## Word frequency list
+
+`word_frequency.txt` lists the 10,000 most frequent English words, in rank
+order, from [wordfreq](https://github.com/rspeer/wordfreq) 3.1.1
+(`top_n_list('en', 20000)`, keeping entries that consist only of letters with
+internal hyphens or apostrophes). wordfreq is by Robyn Speer; its data is
+licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/),
+and this derived list is distributed under the same license.

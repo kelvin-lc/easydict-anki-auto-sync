@@ -44,6 +44,8 @@ def main():
     parser.add_argument('--deck', default='Easydict 生词', help='destination deck')
     parser.add_argument('--interval', type=int, default=300, help='scan interval in seconds (min 60)')
     parser.add_argument('--voice', default='Samantha', help='macOS say voice')
+    parser.add_argument('--wordlist-deck', default='',
+                        help='premade word-list deck (notes with a Word field); its copy of a looked-up word is suspended')
     args = parser.parse_args()
     if sys.platform != 'darwin':
         parser.error('this integration currently requires macOS')
@@ -73,13 +75,15 @@ def main():
             shutil.copy2(APP_DIR / 'sync.py', backup / 'sync.py')
         print(f'Previous program and agent saved to {backup}')
 
-    shutil.copy2(pathlib.Path(__file__).with_name('sync.py'), APP_DIR / 'sync.py')
+    for name in ('sync.py', 'word_frequency.txt'):
+        shutil.copy2(pathlib.Path(__file__).with_name(name), APP_DIR / name)
     environment = {
         'EASYDICT_ANKI_PROFILE': profile,
         'EASYDICT_ANKI_DECK': args.deck,
         'EASYDICT_ANKI_POLL_SECONDS': str(args.interval),
         'EASYDICT_ANKI_VOICE': args.voice,
         'EASYDICT_ANKI_FFMPEG': ffmpeg,
+        'EASYDICT_ANKI_WORDLIST_DECK': args.wordlist_deck,
     }
     spec = {
         'Label': LABEL,

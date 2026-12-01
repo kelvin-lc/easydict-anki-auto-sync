@@ -11,6 +11,11 @@ This is an independent bridge, not an official Easydict or Anki add-on. [AnkiCon
 ### 效果
 
 - 只收录 Easydict 历史中的英文单词，跳过短语、整句及无中文释义的记录；同一单词去重。
+- 按词频分级，避免偏词占用复习时间。依据 [wordfreq](https://github.com/rspeer/wordfreq) 英文词频前 1 万的词表，按原形计算排名（studies 按 study）：
+  - 前 5 千（标签 `freq-core`）：正常复习，并额外生成一张**听音卡**：正面只播放发音，听音回想词义，用来练习听力中的音形对应。
+  - 5 千～1 万（`freq-common`）：正常复习。
+  - 1 万以外（`freq-rare`，含拼写错误和专业术语）：照常生成卡片，但**暂停**，不进入每日复习。超过一小时后再次查询同一个词（含其屈折形式）会自动恢复，并加标签 `relookup`。已复习到间隔 21 天及以上的卡不会被暂停。若想背某个暂停的词，在 Anki 浏览器搜索 `tag:freq-rare is:suspended`，选中后取消暂停即可。
+  - 已有卡片在升级后的第一轮扫描中按同样规则处理一次。
 - 正面显示单词、英美音标和播放按钮；背面显示分词性释义（每个词性最多四项，略去人名）、词根与助记、最多两条双语例句，以及默认展开、可收起的词形变化、同根词和近义词。词典未返回的内容会留空。
 - 若 Easydict 中配置了 DeepSeek（或其他 OpenAI 兼容）服务，脚本复用其 API 地址、密钥和模型，为每个词生成一行词根拆解和一句助记，无需另行配置。可用环境变量 `EASYDICT_ANKI_LLM_URL`、`EASYDICT_ANKI_LLM_KEY`、`EASYDICT_ANKI_LLM_MODEL` 覆盖。未配置时跳过这一项。词源由模型生成，可能不准确。
 - 只是屈折变化、没有独立常用词义的词（如 reserving、rituals）会归并到原形：原形尚无卡片时改名并保留复习进度，已有卡片时删除重复卡。glasses、better 等有独立词义的词保持独立。
@@ -111,6 +116,28 @@ python3 install.py
 
 若希望在 Mac 上只保留 Again / Good，参见 [两按钮插件安装和学习设置](anki_addon/README.md)。其中也说明了已有卡片的样式如何更新；主安装器不会自动安装该插件。
 
+### 可选：和现成词表（如 Oxford 3000）合成一个学习入口
+
+查词卡每天只有几张，可以用一个现成的高频词表补足每天的新卡：
+
+1. 在 Anki 里建一个父牌组（如 `英语`），把查词牌组和词表牌组都移进去，成为它的子牌组。子牌组按名称排序，查词牌组排在前面，新卡就会先从它里面取。
+2. 父牌组选项：每日新卡数设为你想要的总量；新卡收集顺序保持“牌组”（默认）；复习上限设高一些（默认情况下新卡也受复习上限约束）。两个子牌组的每日新卡数不要低于父牌组，否则会两边各取一点，而不是先取完查词牌组。
+3. 安装时把完整的牌组名告诉脚本：
+
+```bash
+python3 install.py --deck "英语::Easydict 生词" --wordlist-deck "英语::Oxford 3000"
+```
+
+`--wordlist-deck` 指向的牌组需要有 `Word` 字段。查到的词若在词表里，词表中的那张卡会被暂停（打上 `in-easydict` 标签），只保留信息更全的查词卡；即使词频低于 1 万，也不会因为“偏词”而被暂停。
+
+**划掉已经认识的词。** 词表里有很多你早就认识的词，可以先筛一遍：
+
+```bash
+python3 screen_known.py --deck "英语::Oxford 3000"
+```
+
+浏览器会打开一个本地网页（只监听 127.0.0.1），按级别列出词表里的词，点一下划掉一个。A1 默认反过来：整级都算认识，只圈出不认识的；每一级都可以在这两种方式之间切换。默认不显示中文，需要时按 M 查看，按 P 听发音。保存后，划掉的词在 Anki 中被暂停并打上 `known` 标签；在网页里取消划线再保存即可恢复。未保存的选择会留在浏览器里，下次打开还在。
+
 ### AnkiWeb 同步
 
 在 Anki 桌面版点击“同步”，让卡片与 MP3 上传到 AnkiWeb。初次同步若出现“上传本机 / 下载云端”的冲突提示，请先确认哪一侧有需要保留的卡片；选择下载会替换本机未同步的修改。Anki 的[同步说明](https://docs.ankiweb.net/syncing.html)介绍了合并不同设备内容的方法。
@@ -127,6 +154,8 @@ python3 install.py
 | AnkiConnect API version 6，地址 `127.0.0.1:8765` | AnkiConnect 插件 | 新词留在队列中；日志出现连接或 AnkiConnect 错误 |
 | 复习界面钩子 `reviewer_will_init_answer_buttons`、`reviewer_will_answer_card` | Anki（仅两按钮插件） | Anki 启动时提示插件错误，复习界面恢复为四个按钮 |
 | `/usr/bin/say`、`/usr/bin/defaults`、`/usr/bin/python3`、`ffmpeg` | macOS 与 Homebrew | 没有音频，或后台无法启动；重新运行 `python3 install.py` |
+| 查询历史条目的 `timestamp`（自 2001-01-01 起的秒数）；Easydict 对重复查询只保留一条并刷新时间 | Easydict 内部存储格式 | 再次查询不再恢复暂停的偏词，其余功能不受影响 |
+| 运行目录中的 `word_frequency.txt` | 本仓库，由安装器复制 | 不再按词频分级；日志出现 `Frequency tiers disabled`，重新运行安装器 |
 
 升级 Easydict、Anki 或 macOS 后，花一分钟确认：
 
@@ -192,7 +221,7 @@ Use `python3 install.py --profile "Your Anki profile"` if Anki is closed. Option
 
 After installation, close Terminal if desired. The service starts at macOS login and keeps running independently of Anki. With Anki open and the Mac awake, look up a new English word with a Chinese translation, wait 5–10 minutes, and check the automatically created `Easydict 生词` deck. Preview the card and click its audio button. Desktop-only use does not require an AnkiWeb account.
 
-The background process polls Easydict's saved query history, queues English words, creates Anki notes through AnkiConnect when Anki is available, and attaches a small MP3 generated once per word with macOS `say` and `ffmpeg`. Detailed definitions come from the same Youdao dictionary endpoint used by Easydict. If Easydict has a DeepSeek (OpenAI-compatible) service configured, the script reuses its endpoint, key, and model to add a one-line word-root breakdown and a short mnemonic (override with `EASYDICT_ANKI_LLM_URL`, `_KEY`, `_MODEL`); the word and a short gloss are sent to that service. Pure inflections such as `reserving` are folded into their lemma. The service prefers macOS's `/usr/bin/python3` so Python upgrades do not break it. Ready work is drained sequentially in batches of three, with a 0.3-second pause between batches, without waiting another polling interval. Anki connection interruptions leave tasks eligible for the next scan; dictionary and audio-generation failures retry after an hour. Sync using Anki desktop to make the cards and MP3s available on AnkiWeb.
+The background process polls Easydict's saved query history, queues English words, creates Anki notes through AnkiConnect when Anki is available, and attaches a small MP3 generated once per word with macOS `say` and `ffmpeg`. Detailed definitions come from the same Youdao dictionary endpoint used by Easydict. If Easydict has a DeepSeek (OpenAI-compatible) service configured, the script reuses its endpoint, key, and model to add a one-line word-root breakdown and a short mnemonic (override with `EASYDICT_ANKI_LLM_URL`, `_KEY`, `_MODEL`); the word and a short gloss are sent to that service. Pure inflections such as `reserving` are folded into their lemma. Cards are tiered by the lemma's rank in the bundled [wordfreq](https://github.com/rspeer/wordfreq) top-10,000 list: the top 5,000 (`freq-core`) also get an audio-only listening card; ranks 5,001–10,000 (`freq-common`) are reviewed normally; anything rarer (`freq-rare`) is created suspended unless a card already has an interval of 21+ days, and is unsuspended (tagged `relookup`) when the word is looked up again more than an hour later. Existing cards are tiered once after upgrading. To top up daily new cards from a premade list such as Oxford 3000, put both decks under one parent deck (deck gather order, equal new-card limits), install with `--deck "Parent::Easydict 生词" --wordlist-deck "Parent::Oxford 3000"` so a looked-up word suspends the list's copy (tagged `in-easydict`), and run `python3 screen_known.py --deck "Parent::Oxford 3000"` for a local page that suspends words you already know (tagged `known`). The service prefers macOS's `/usr/bin/python3` so Python upgrades do not break it. Ready work is drained sequentially in batches of three, with a 0.3-second pause between batches, without waiting another polling interval. Anki connection interruptions leave tasks eligible for the next scan; dictionary and audio-generation failures retry after an hour. Sync using Anki desktop to make the cards and MP3s available on AnkiWeb.
 
 ### After upgrading Easydict or Anki
 
@@ -200,4 +229,4 @@ The script relies on details that are not public APIs: Easydict's query-history 
 
 ## License and attribution
 
-GPL-3.0. The Youdao request and dictionary parsing are adapted from Easydict. See [THIRD_PARTY.md](THIRD_PARTY.md) and [LICENSE](LICENSE). Dictionary content belongs to its provider. This repository does not bundle dictionary entries or user data.
+GPL-3.0. The Youdao request and dictionary parsing are adapted from Easydict. `word_frequency.txt` is derived from wordfreq data (CC BY-SA 4.0). See [THIRD_PARTY.md](THIRD_PARTY.md) and [LICENSE](LICENSE). Dictionary content belongs to its provider. This repository does not bundle dictionary entries or user data.

@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>划掉一眼就认识的词</title>
+<style>
+:root {
+  --paper: #F3F6F8;
+  --ink: #1F2B37;
+  --pencil: #5F6B77;
+  --pen: #2747B8;
+  --rule: #D6DEE6;
+  --row: 2.5rem;
+  --gutter: clamp(1rem, 4vw, 3rem);
+  --serif: Charter, "Iowan Old Style", "Songti SC", Georgia, serif;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+}
+button { font: inherit; color: inherit; cursor: pointer; }
+button:focus-visible { outline: 2px solid var(--pen); outline-offset: 2px; }
+
+.bar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--paper);
+  border-bottom: 1px solid var(--rule);
+  padding: 1.25rem var(--gutter) 0;
+}
+.bar-top, .levels { max-width: 72rem; margin-left: auto; margin-right: auto; }
+/* These carry their own side padding, so they get it on top of the 72rem column. */
+main, .inspector-in { max-width: calc(72rem + 2 * var(--gutter)); margin-left: auto; margin-right: auto; }
+.bar-top { display: flex; gap: 1rem 2rem; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
+h1 { font-family: var(--serif); font-weight: 700; font-size: clamp(1.5rem, 3vw, 2rem); line-height: 1.2; margin: 0; }
+.lede { color: var(--pencil); margin: .35rem 0 0; max-width: 34em; }
+.save {
+  background: var(--pen);
+  color: #fff;
+  border: 1px solid var(--pen);
+  border-radius: 6px;
+  padding: .6rem 1.1rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.save:disabled { background: transparent; color: var(--pencil); border-color: var(--rule); cursor: default; font-weight: 400; }
+
+.levels { display: flex; gap: .25rem; margin-top: 1rem; overflow-x: auto; }
+.tab {
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: .4rem 1rem .55rem 0;
+  margin-right: 1rem;
+  text-align: left;
+  color: var(--pencil);
+}
+.tab .lv { display: block; font-family: var(--serif); font-size: 1.25rem; line-height: 1.2; color: var(--ink); }
+.tab .ct { font-size: .8125rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tab[aria-selected="true"] { border-bottom-color: var(--ink); }
+
+main { flex: 1; width: 100%; padding: 1rem var(--gutter) 2.5rem; }
+.level-head { display: flex; justify-content: space-between; align-items: baseline; gap: .5rem 1.5rem; flex-wrap: wrap; color: var(--pencil); margin-bottom: .5rem; }
+.level-head p { margin: 0; }
+.head-actions { display: flex; gap: .25rem 1.5rem; flex-wrap: wrap; }
+.bulk { background: none; border: 0; padding: .25rem 0; color: var(--pen); text-decoration: underline; text-underline-offset: 3px; }
+.hidden-note { font-size: .875rem; color: var(--pencil); margin: 0 0 1rem; }
+
+/* Ruled like an exercise book: one rule under every row of words. */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
+  grid-auto-rows: var(--row);
+  column-gap: 1rem;
+  background-image: linear-gradient(to bottom, transparent calc(var(--row) - 1px), var(--rule) calc(var(--row) - 1px));
+  background-size: 100% var(--row);
+}
+.word {
+  justify-self: start;
+  align-self: center;
+  position: relative;
+  max-width: 100%;
+  margin-left: -.35rem;
+  padding: .1rem .35rem;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  font-family: var(--serif);
+  font-size: 1.125rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  scroll-margin: 11rem 0 6rem;
+}
+.word:hover, .word.current { background: rgba(39, 71, 184, .08); }
+/* The pen stroke: drawn left to right when a word is crossed out. */
+.word::after {
+  content: "";
+  position: absolute;
+  left: .15rem;
+  right: .15rem;
+  top: 54%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--pen);
+  transform: rotate(-2.5deg) scaleX(0);
+  transform-origin: left center;
+  transition: transform .22s cubic-bezier(.3, .7, .4, 1);
+}
+.word[aria-pressed="true"]::after { transform: rotate(-2.5deg) scaleX(1); }
+.word.saved { color: var(--pencil); }
+.word.saved::after { background: var(--pencil); transition: none; }
+.word.restore { text-decoration: underline dotted var(--pen) 2px; text-underline-offset: 5px; }
+/* "Keep" mode: words are crossed out unless circled, the way you ring unknown words in a word book. */
+.grid.keep .word { padding: .1rem .65rem; margin-left: -.65rem; }
+.grid.keep .word::after { display: none; }
+.word::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1.5px solid var(--pen);
+  border-radius: 50%;
+  opacity: 0;
+  transform: rotate(-3deg) scale(.6);
+  transition: transform .2s cubic-bezier(.3, .7, .4, 1), opacity .15s;
+  pointer-events: none;
+}
+.grid.keep .word[aria-pressed="true"] { color: var(--pen); }
+.grid.keep .word[aria-pressed="true"]::before { opacity: 1; transform: rotate(-3deg) scale(1); }
+
+.notice { padding: 3rem 0; color: var(--pencil); }
+.notice button { margin-top: .75rem; background: none; border: 1px solid var(--rule); border-radius: 6px; padding: .4rem .9rem; }
+
+.inspector { position: sticky; bottom: 0; z-index: 2; background: var(--paper); border-top: 1px solid var(--rule); }
+.inspector-in { display: flex; align-items: baseline; flex-wrap: wrap; gap: .4rem 1.25rem; min-height: 4.25rem; padding: .8rem var(--gutter); }
+.peek-word { font-family: var(--serif); font-size: 1.5rem; line-height: 1.2; }
+.peek-usage { color: var(--pencil); font-size: .875rem; }
+.peek-meaning { flex: 1 1 14rem; min-width: 0; }
+.reveal { background: none; border: 1px dashed var(--rule); border-radius: 4px; padding: .15rem .6rem; color: var(--pencil); }
+.play { background: none; border: 1px solid var(--rule); border-radius: 4px; padding: .15rem .7rem; }
+.play:disabled { opacity: .45; cursor: default; }
+.keys { display: flex; gap: 1rem; color: var(--pencil); font-size: .8125rem; }
+kbd { font: inherit; background: #fff; color: var(--ink); border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4px; padding: 0 .35rem; margin-right: .3rem; }
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 5.5rem;
+  z-index: 3;
+  transform: translate(-50%, .5rem);
+  background: var(--ink);
+  color: #fff;
+  padding: .6rem 1rem;
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .2s, transform .2s;
+}
+.toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+@media (max-width: 640px) {
+  .bar { position: static; }
+  .keys { display: none; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .word::after, .word::before, .toast { transition: none; }
+}
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="bar-top">
+    <div>
+      <h1>划掉一眼就认识的词</h1>
+      <p class="lede">看到英文能立刻想起中文意思，才划掉。要想一下的，留给 Anki 去教。</p>
+    </div>
+    <button id="save" class="save" type="button" disabled
+            title="划掉的词会在 Anki 里暂停并打上 known 标签，以后不再出现">没有未保存的改动</button>
+  </div>
+  <nav class="levels" id="levels" role="tablist" aria-label="级别"></nav>
+</header>
+
+<main id="main">
+  <div class="level-head">
+    <p id="count"></p>
+    <div class="head-actions">
+      <button id="bulk" class="bulk" type="button"></button>
+      <button id="mode" class="bulk" type="button"></button>
+    </div>
+  </div>
+  <p id="hidden-note" class="hidden-note" hidden></p>
+  <div id="grid" class="grid" aria-label="单词，点一下划掉或恢复"></div>
+</main>
+
+<footer class="inspector">
+  <div class="inspector-in">
+    <span id="peek-word" class="peek-word"></span>
+    <span id="peek-usage" class="peek-usage"></span>
+    <span class="peek-meaning" id="peek-meaning" aria-live="polite"></span>
+    <button id="play" class="play" type="button" disabled>听发音</button>
+    <div class="keys" aria-hidden="true">
+      <span><kbd>←↑↓→</kbd>移动</span>
+      <span><kbd>空格</kbd><span id="key-space">划掉或恢复</span></span>
+      <span><kbd>M</kbd>看释义</span>
+      <span><kbd>P</kbd>听发音</span>
+    </div>
+  </div>
+</footer>
+<div id="toast" class="toast" role="status"></div>
+
+<script>
+const CONFIG = __CONFIG__;
+const STORE = 'screen-known:' + CONFIG.deck;
+const $ = (id) => document.getElementById(id);
+
+let items = [];
+let byId = new Map();
+let levels = [];
+let level = null;
+let hidden = 0;
+let current = null;
+// Unsaved choices survive reloads: note id -> crossed out?
+const pending = new Map(Object.entries(JSON.parse(localStorage.getItem(STORE) || '{}'))
+  .map(([id, value]) => [Number(id), value]));
+
+// Per level: 'cross' = click what you know; 'keep' = everything counts as known except what you circle.
+const MODES = 'screen-known-modes:' + CONFIG.deck;
+const modes = Object.assign({ A1: 'keep' }, JSON.parse(localStorage.getItem(MODES) || '{}'));
+const modeOf = (name) => modes[name] === 'keep' ? 'keep' : 'cross';
+const fallback = (item) => modeOf(item.level) === 'keep' ? true : item.known;
+const crossed = (item) => pending.has(item.id) ? pending.get(item.id) : fallback(item);
+const inLevel = () => items.filter((item) => item.level === level);
+const persist = () => localStorage.setItem(STORE, JSON.stringify(Object.fromEntries(pending)));
+
+function setCrossed(item, value) {
+  if (value === fallback(item)) pending.delete(item.id);
+  else pending.set(item.id, value);
+}
+
+// What saving would change in Anki, across all levels.
+function changes() {
+  const known = [];
+  const unknown = [];
+  for (const item of items) {
+    const isCrossed = crossed(item);
+    if (isCrossed && !item.known) known.push(item.id);
+    else if (!isCrossed && item.known) unknown.push(item.id);
+  }
+  return { known, unknown };
+}
+
+async function load() {
+  try {
+    const response = await fetch('/api/words');
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || '读取失败');
+    items = data.items;
+    hidden = data.hidden;
+    byId = new Map(items.map((item) => [item.id, item]));
+    for (const [id, value] of pending) {
+      const item = byId.get(id);
+      if (!item || fallback(item) === value) pending.delete(id);
+    }
+    persist();
+    levels = [...new Set(items.map((item) => item.level))];
+    if (!levels.includes(level)) {
+      level = levels.find((name) => items.some((item) => item.level === name && !item.known)) || levels[0];
+    }
+    render();
+  } catch (error) {
+    showNotice(error.message === 'Failed to fetch' ? '本页的服务已停止。在终端重新运行 python3 screen_known.py。' : error.message);
+  }
+}
+
+function showNotice(message) {
+  const box = document.createElement('div');
+  box.className = 'notice';
+  const text = document.createElement('p');
+  text.textContent = message;
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.textContent = '重新读取';
+  retry.onclick = () => { $('main').replaceChildren(...original); load(); };
+  box.append(text, retry);
+  $('main').replaceChildren(box);
+}
+const original = [...document.getElementById('main').children];
+
+function render() {
+  renderTabs();
+  renderGrid();
+  renderHead();
+  renderSave();
+}
+
+function renderTabs() {
+  $('levels').replaceChildren(...levels.map((name) => {
+    const all = items.filter((item) => item.level === name);
+    const done = all.filter(crossed).length;
+    const tab = document.createElement('button');
+    tab.type = 'button';
+    tab.className = 'tab';
+    tab.setAttribute('role', 'tab');
+    tab.setAttribute('aria-selected', String(name === level));
+    tab.innerHTML = '<span class="lv"></span><span class="ct"></span>';
+    tab.querySelector('.lv').textContent = name;
+    tab.querySelector('.ct').textContent = `划掉 ${done} / ${all.length}`;
+    tab.onclick = () => { level = name; render(); window.scrollTo({ top: 0 }); };
+    return tab;
+  }));
+}
+
+function renderGrid() {
+  const fragment = document.createDocumentFragment();
+  for (const item of inLevel()) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'word';
+    button.dataset.id = item.id;
+    button.textContent = item.word;
+    button.tabIndex = -1;
+    paint(button);
+    fragment.append(button);
+  }
+  $('grid').replaceChildren(fragment);
+  $('grid').classList.toggle('keep', modeOf(level) === 'keep');
+  const first = $('grid').firstElementChild;
+  if (first) first.tabIndex = 0;
+  setCurrent(first);
+}
+
+function paint(button) {
+  const item = byId.get(Number(button.dataset.id));
+  const isCrossed = crossed(item);
+  const keep = modeOf(item.level) === 'keep';
+  // Pressed = the word you clicked: crossed out, or (in keep mode) circled to keep.
+  button.setAttribute('aria-pressed', String(keep ? !isCrossed : isCrossed));
+  button.classList.toggle('saved', item.known && isCrossed);
+  button.classList.toggle('restore', !keep && item.known && !isCrossed);
+  button.title = item.known && !isCrossed ? '保存后会在 Anki 里恢复' : '';
+}
+
+function renderHead() {
+  const all = inLevel();
+  const done = all.filter(crossed).length;
+  const keep = modeOf(level) === 'keep';
+  $('count').textContent = keep
+    ? `${level} 共 ${all.length} 个词。圈出不认识的（已圈 ${all.length - done} 个），其余 ${done} 个保存时全部划掉`
+    : `${level} 共 ${all.length} 个词，已划掉 ${done} 个`;
+  $('bulk').hidden = keep;
+  $('bulk').textContent = done === all.length ? '这一级全部恢复' : '把这一级剩下的全部划掉';
+  $('mode').textContent = keep ? '改成：点选的词划掉' : '改成：只保留点选的词';
+  $('key-space').textContent = keep ? '圈出或取消' : '划掉或恢复';
+  $('hidden-note').hidden = !hidden;
+  $('hidden-note').textContent = `另有 ${hidden} 个词已经在查词牌组里学，这里不再列出。`;
+}
+
+function renderSave() {
+  const { known, unknown } = changes();
+  const parts = [];
+  if (known.length) parts.push(`暂停 ${known.length} 个词`);
+  if (unknown.length) parts.push(`恢复 ${unknown.length} 个词`);
+  $('save').disabled = !parts.length;
+  $('save').textContent = parts.length ? '保存：' + parts.join('，') : '没有未保存的改动';
+}
+
+function refreshCounts() {
+  renderTabs();
+  renderHead();
+  renderSave();
+}
+
+function toggle(button) {
+  const item = byId.get(Number(button.dataset.id));
+  setCrossed(item, !crossed(item));
+  persist();
+  paint(button);
+  refreshCounts();
+}
+
+function setCurrent(button) {
+  if (current) current.classList.remove('current');
+  current = button;
+  if (!button) {
+    $('peek-word').textContent = '';
+    $('peek-usage').textContent = '';
+    $('peek-meaning').replaceChildren();
+    $('play').disabled = true;
+    return;
+  }
+  button.classList.add('current');
+  const item = byId.get(Number(button.dataset.id));
+  $('peek-word').textContent = item.word;
+  $('peek-usage').textContent = item.usage;
+  const reveal = document.createElement('button');
+  reveal.type = 'button';
+  reveal.className = 'reveal';
+  reveal.textContent = '先想一想，再看释义';
+  reveal.onclick = showMeaning;
+  $('peek-meaning').replaceChildren(reveal);
+  $('play').disabled = !item.audio;
+}
+
+function showMeaning() {
+  if (!current) return;
+  $('peek-meaning').textContent = byId.get(Number(current.dataset.id)).meaning || '（没有释义）';
+}
+
+let audio = null;
+function play() {
+  if (!current) return;
+  const item = byId.get(Number(current.dataset.id));
+  if (!item.audio) return;
+  if (audio) audio.pause();
+  audio = new Audio('/media/' + encodeURIComponent(item.audio));
+  audio.play().catch(() => toast('播放失败：Anki 里找不到这个音频文件'));
+}
+
+function columns(grid) {
+  const top = grid.firstElementChild.offsetTop;
+  let count = 0;
+  for (const child of grid.children) {
+    if (child.offsetTop !== top) break;
+    count += 1;
+  }
+  return count;
+}
+
+function moveFocus(from, offset) {
+  const grid = $('grid');
+  const list = [...grid.children];
+  const target = list[list.indexOf(from) + offset];
+  if (!target) return;
+  from.tabIndex = -1;
+  target.tabIndex = 0;
+  target.focus();
+  target.scrollIntoView({ block: 'nearest' });
+}
+
+$('grid').addEventListener('click', (event) => {
+  const button = event.target.closest('.word');
+  if (!button) return;
+  toggle(button);
+  setCurrent(button);
+});
+$('grid').addEventListener('pointerover', (event) => {
+  const button = event.target.closest('.word');
+  if (button && button !== current) setCurrent(button);
+});
+$('grid').addEventListener('focusin', (event) => {
+  const button = event.target.closest('.word');
+  if (button) {
+    for (const other of $('grid').querySelectorAll('.word[tabindex="0"]')) other.tabIndex = -1;
+    button.tabIndex = 0;
+    setCurrent(button);
+  }
+});
+$('grid').addEventListener('keydown', (event) => {
+  const button = event.target.closest('.word');
+  if (!button || event.metaKey || event.ctrlKey || event.altKey) return;
+  const steps = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns($('grid')), ArrowDown: columns($('grid')) };
+  if (event.key in steps) {
+    event.preventDefault();
+    moveFocus(button, steps[event.key]);
+  } else if (event.key === 'm' || event.key === 'M') {
+    showMeaning();
+  } else if (event.key === 'p' || event.key === 'P') {
+    play();
+  }
+});
+$('play').onclick = play;
+
+$('bulk').onclick = () => {
+  const all = inLevel();
+  const value = all.some((item) => !crossed(item));
+  for (const item of all) setCrossed(item, value);
+  persist();
+  for (const button of $('grid').children) paint(button);
+  refreshCounts();
+};
+
+$('mode').onclick = () => {
+  const touched = inLevel().filter((item) => pending.has(item.id));
+  if (touched.length && !confirm(`换一种方式会清空这一级已经点选的 ${touched.length} 个词，继续吗？`)) return;
+  for (const item of touched) pending.delete(item.id);
+  modes[level] = modeOf(level) === 'keep' ? 'cross' : 'keep';
+  localStorage.setItem(MODES, JSON.stringify(modes));
+  persist();
+  renderGrid();
+  refreshCounts();
+};
+
+$('save').onclick = async () => {
+  const { known, unknown } = changes();
+  $('save').disabled = true;
+  $('save').textContent = '正在保存…';
+  try {
+    const response = await fetch('/api/apply', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Token': CONFIG.token },
+      body: JSON.stringify({ known, unknown }),
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || '保存失败');
+    const parts = [];
+    if (data.known) parts.push(`已暂停 ${data.known} 个词`);
+    if (data.unknown) parts.push(`已恢复 ${data.unknown} 个词`);
+    toast(parts.join('，'));
+    await load();
+  } catch (error) {
+    toast(error.message === 'Failed to fetch' ? '保存失败：本页的服务已停止' : error.message);
+    renderSave();
+  }
+};
+
+let toastTimer = 0;
+function toast(message) {
+  $('toast').textContent = message;
+  $('toast').classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').classList.remove('show'), 3200);
+}
+
+load();
+</script>
+</body>
+</html>

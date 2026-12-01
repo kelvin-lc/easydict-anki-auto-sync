@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""A local page for crossing out words you already know in a premade Anki deck.
+
+Crossed-out notes are tagged `known` and suspended; un-crossing restores them.
+Needs Anki open with AnkiConnect. Only listens on 127.0.0.1.
+"""
+import argparse
+import base64
+import html
+import json
+import pathlib
+import re
+import secrets
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from sync import AnkiUnavailable, api
+
+KNOWN_TAG = 'known'
+LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2']
+PAGE = pathlib.Path(__file__).with_name('screen_known.html')
+
+
+def text(value):
+    value = html.unescape(re.sub(r'<[^>]+>', ' ', value or '')).replace('\xa0', ' ')
+    return ' '.join(value.split())
+
+
+def build_items(notes, suspended):
+    """Words to screen, plus how many were hidden because they are suspended for other reasons."""
+    items, hidden = [], 0
+    for item in notes:
+        fields = item['fields']
+        value = lambda name: fields.get(name, {}).get('value', '')
+        known = KNOWN_TAG in (tag.lower() for tag in item.get('tags', []))
+        if not known and any(card in suspended for card in item.get('cards', [])):
+            hidden += 1  # e.g. tagged in-easydict: the lookup deck already teaches it.
+            continue
+        sound = re.search(r'\[sound:([^\]]+)\]', value('Audio'))
+        items.append({'id': item['noteId'], 'word': text(value('Word')), 'meaning': text(value('Meaning')),
+                      'usage': text(value('Usage')), 'level': text(value('Level')) or '其他',
+                      'audio': sound[1] if sound else '', 'known': known})
+    rank = lambda level: LEVELS.index(level) if level in LEVELS else len(LEVELS)
+    items.sort(key=lambda i: (rank(i['level']), i['word'].lower()))
+    return items, hidden
+
+
+def apply_changes(call, known, unknown, allowed):
+    known = [i for i in known if isinstance(i, int) and i in allowed]
+    unknown = [i for i in unknown if isinstance(i, int) and i in allowed]
+    cards = lambda notes: call('findCards', query='nid:' + ','.join(map(str, notes)))
+    if known:
+        call('addTags', notes=known, tags=KNOWN_TAG)
+        call('suspend', cards=cards(known))
+    if unknown:
+        call('removeTags', notes=unknown, tags=KNOWN_TAG)
+        call('unsuspend', cards=cards(unknown))
+    return len(known), len(unknown)
+
+
+class Handler(BaseHTTPRequestHandler):
+    deck = token = ''
+    allowed, sounds = set(), set()
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body, kind='application/json; charset=utf-8'):
+        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header('Content-Type', kind)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def trusted_host(self):
+        port = self.server.server_address[1]
+        if self.headers.get('Host') in (f'127.0.0.1:{port}', f'localhost:{port}'):
+            return True
+        self.reply(403, {'error': 'Open this page through 127.0.0.1.'})
+        return False
+
+    def guarded(self, work):
+        try:
+            work()
+        except AnkiUnavailable:
+            self.reply(503, {'error': '连不上 Anki。打开 Anki（需要 AnkiConnect）后再试。'})
+        except Exception as exc:
+            self.reply(500, {'error': f'Anki 返回错误：{exc}'})
+
+    def do_GET(self):
+        if not self.trusted_host():
+            return
+        if self.path == '/':
+            page = PAGE.read_text(encoding='utf-8')
+            config = json.dumps({'deck': self.deck, 'token': self.token}, ensure_ascii=False).replace('<', '\\u003c')
+            page = page.replace('__CONFIG__', config)
+            self.reply(200, page.encode(), 'text/html; charset=utf-8')
+        elif self.path == '/api/words':
+            self.guarded(self.words)
+        elif self.path.startswith('/media/'):
+            self.guarded(self.media)
+        else:
+            self.reply(404, {'error': 'Not found'})
+
+    def words(self):
+        notes = api('notesInfo', query=f'deck:"{self.deck}"')
+        suspended = set(api('findCards', query=f'deck:"{self.deck}" is:suspended'))
+        items, hidden = build_items(notes, suspended)
+        Handler.allowed = {i['id'] for i in items}
+        Handler.sounds = {i['audio'] for i in items if i['audio']}
+        self.reply(200, {'deck': self.deck, 'items': items, 'hidden': hidden})
+
+    def media(self):
+        name = self.path[len('/media/'):]
+        if name not in self.sounds:
+            return self.reply(404, {'error': 'Unknown audio file'})
+        data = api('retrieveMediaFile', filename=name)
+        if not data:
+            return self.reply(404, {'error': 'Audio missing from Anki media'})
+        self.reply(200, base64.b64decode(data), 'audio/mpeg')
+
+    def do_POST(self):
+        if not self.trusted_host():
+            return
+        if self.path != '/api/apply' or not secrets.compare_digest(self.headers.get('X-Token', ''), self.token):
+            return self.reply(403, {'error': 'Reload the page and try again.'})
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
+        except ValueError:
+            return self.reply(400, {'error': 'Invalid JSON'})
+        def work():
+            known, unknown = apply_changes(api, body.get('known', []), body.get('unknown', []), self.allowed)
+            self.reply(200, {'known': known, 'unknown': unknown})
+        self.guarded(work)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Cross out words you already know in an Anki deck')
+    parser.add_argument('--deck', default='英语::Oxford 3000', help='deck whose notes have Word / Meaning / Level fields')
+    parser.add_argument('--port', type=int, default=8767)
+    parser.add_argument('--no-open', action='store_true', help='do not open a browser')
+    args = parser.parse_args()
+    Handler.deck, Handler.token = args.deck, secrets.token_urlsafe(24)
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    url = f'http://127.0.0.1:{args.port}/'
+    print(f'Screening {args.deck!r} at {url}  (Ctrl+C to stop)')
+    if not args.no_open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()

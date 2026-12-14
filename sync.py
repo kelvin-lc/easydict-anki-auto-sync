@@ -43,10 +43,12 @@ CORE_RANK, COMMON_RANK = 5000, 10000
 TIER_TAGS = 'freq-core freq-common freq-rare relookup wordlist'
 MATURE_DAYS = 21
 LEECH_HINT_TAG = 'leech-hint'
+RICH_TAG = 'easydict-rich'  # Word-list notes that already carry the dictionary entry and hints.
+WORDLIST_SECONDS = 120  # Per scan, so new lookups are not held up by the word-list backfill.
 RELOOKUP_SECONDS = 3600
 APPLE_EPOCH = 978307200  # Easydict timestamps count seconds from 2001-01-01.
 # Bump when CSS or templates change; existing note types are refreshed once.
-STYLE_VERSION = 'easydict-card-v5'
+STYLE_VERSION = 'easydict-card-v6'
 CSS = '''/* ''' + STYLE_VERSION + ''' */
 .card {
   --paper: #faf9f6;
@@ -137,17 +139,23 @@ LISTEN_BACK = FRONT + DETAILS
 TEMPLATES = {'英文 → 中文': {'Front': FRONT, 'Back': BACK},
              '听音 → 中文': {'Front': LISTEN_FRONT, 'Back': LISTEN_BACK}}
 WORDLIST_FIELDS = {'Word', 'Meaning', 'Audio'}
+# Added to the word-list note type so its back can show DETAILS like a lookup card.
+WORDLIST_RICH_FIELDS = ['Phonetic', 'Definition', 'Examples', 'Forms', 'Family', 'Related', 'Source',
+                        'Roots', 'Mnemonic', 'Contrast']
 
 
 def wordlist_templates(fields):
-    """Listening-only card for a premade list: its words also turn up in reading, so train the ear."""
+    """Listening-only card for a premade list: its words also turn up in reading, so train the ear.
+
+    The back is the lookup card's; `fields` must already include WORDLIST_RICH_FIELDS.
+    """
     optional = lambda name, markup: markup if name in fields else ''
     hint = optional('Hint', '{{#Hint}}<div class="phonetic">{{Hint}}</div>{{/Hint}}')
     usage = optional('Usage', '{{#Usage}}<div class="phonetic">{{Usage}}</div>{{/Usage}}')
     front = ('<div class="entry">{{#Audio}}<div class="prompt">听音，回想词义</div>{{Audio}}' + hint
              + '{{/Audio}}{{^Audio}}<div class="word">{{Word}}</div>{{/Audio}}</div>')
-    back = ('<div class="entry"><div class="word">{{Word}} {{Audio}}</div>' + usage + '</div>'
-            '<div class="entry"><hr id="answer"><div class="definitions">{{Meaning}}</div></div>')
+    back = ('<div class="entry"><div class="word">{{Word}} {{Audio}}</div>'
+            '{{#Phonetic}}<div class="phonetic">{{Phonetic}}</div>{{/Phonetic}}' + usage + '</div>' + DETAILS)
     return {'Front': front, 'Back': back}
 
 
@@ -264,7 +272,7 @@ def setup_model(call= None):
 
 
 def style_wordlist(call):
-    """Give the word-list note type the lookup cards' style; the two-button add-on keys on it."""
+    """Give the word-list note type the lookup cards' fields and style; the two-button add-on keys on it."""
     ids = call('findNotes', query=f'deck:"{WORDLIST_DECK}"')
     if not ids:
         return
@@ -277,6 +285,10 @@ def style_wordlist(call):
         report('Word list style', f'Word-list note type {model!r} left unstyled: it needs fields '
                f'{", ".join(sorted(WORDLIST_FIELDS))} and exactly one card template')
         return
+    for name in WORDLIST_RICH_FIELDS:
+        if name not in fields:
+            call('modelFieldAdd', modelName=model, fieldName=name)
+            fields = [*fields, name]
     call('updateModelTemplates', model={'name': model, 'templates': {next(iter(templates)): wordlist_templates(fields)}})
     call('updateModelStyling', model={'name': model, 'css': CSS})
     report('Word list style', None)
@@ -393,13 +405,14 @@ _leech_retry = {}
 
 def coach_leeches(call, config, now, generate=leech_fields):
     """Anki tags a card `leech` after repeated lapses; add a look-alike contrast and a fresh example once."""
-    ids = call('findNotes', query=f'note:"{MODEL}" tag:leech -tag:{LEECH_HINT_TAG}') or []
+    scope = f'note:"{MODEL}"' + (f' OR deck:"{WORDLIST_DECK}"' if WORDLIST_DECK else '')
+    ids = call('findNotes', query=f'({scope}) tag:leech -tag:{LEECH_HINT_TAG}') or []
     ids = [i for i in ids if _leech_retry.get(i, 0) <= now][:3]
     for note in call('notesInfo', notes=ids) if ids else []:
         if not note or not note.get('fields'):
             continue
         value = lambda name: html.unescape(re.sub(r'<[^>]+>', ' ', note['fields'].get(name, {}).get('value', '')))
-        word = ' '.join(value('Word').split()).lower()
+        word = list_word(note['fields'].get('Word', {}).get('value', ''))
         try:
             fields = generate(word, clip(value('Definition') or value('Meaning'), 200), config)
         except Exception as exc:
@@ -409,6 +422,54 @@ def coach_leeches(call, config, now, generate=leech_fields):
         call('updateNoteFields', note={'id': note['noteId'], 'fields': fields})
         call('addTags', notes=[note['noteId']], tags=LEECH_HINT_TAG)
         logging.info('Added leech hint to note %s', note['noteId'])
+
+
+def list_word(value):
+    """The headword in a Word field: 'a, an' → a, o’clock → o'clock."""
+    text = html.unescape(re.sub(r'<[^>]+>', ' ', value)).replace('’', "'")
+    return ' '.join(text.split(',')[0].split()).lower()
+
+
+_wordlist_retry = {}
+
+
+def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_fields, budget=WORDLIST_SECONDS):
+    """Give word-list notes the lookup cards' dictionary entry and memory hints.
+
+    Cards already in study go first, then new cards, then suspended ones (they may come back
+    from the listening re-screen). findNotes lists by creation, which is also the new-card order.
+    """
+    started = time.monotonic()
+    base = f'deck:"{WORDLIST_DECK}" -tag:{RICH_TAG} -tag:in-easydict'
+    for query in (f'{base} -is:new -is:suspended', f'{base} -is:suspended', base):
+        for note_id in call('findNotes', query=query) or []:
+            if time.monotonic() - started > budget:
+                return
+            if _wordlist_retry.get(note_id, 0) > now:
+                continue
+            note = (call('notesInfo', notes=[note_id]) or [None])[0]
+            if not note or not note.get('fields'):
+                continue
+            value = lambda name: note['fields'].get(name, {}).get('value', '')
+            word = list_word(value('Word'))
+            try:
+                try:
+                    fields = fetch(word)
+                except ValueError as exc:
+                    fields = {}  # Youdao has no entry; the list's own Meaning stays on the card.
+                    logging.info('No dictionary entry for word-list note %s: %s', note_id, exc)
+                if value('Hint'):
+                    fields.pop('Definition', None)  # The card asks for one sense; keep the list's meaning.
+                gloss = html.unescape(re.sub(r'<[^>]+>', ' ', value('Meaning')))
+                memory = generate(word, clip(gloss, 200), config)
+                memory.pop('lemma', None)
+            except Exception as exc:
+                _wordlist_retry[note_id] = now + 3600
+                logging.warning('Word-list enrichment deferred for note %s: %s', note_id, exc)
+                continue
+            call('updateNoteFields', note={'id': note_id, 'fields': {**fields, **memory}})
+            call('addTags', notes=[note_id], tags=RICH_TAG)
+            logging.info('Enriched word-list note %s', note_id)
 
 
 def find_note(call, word):
@@ -730,8 +791,6 @@ def sync(db, now, call=api, config=llm_config):
           or STYLE_VERSION not in (call('modelStyling', modelName=MODEL) or {}).get('css', '')):
         setup_model(call)
         logging.info('Updated card style to %s', STYLE_VERSION)
-    if WORDLIST_DECK:
-        style_wordlist(call)
     count = 0
     for word, meaning in pending:
         note_id = find_note(call, word)
@@ -798,14 +857,18 @@ def remind(db, now, call=api, alert=show_alert):
 
 
 def tend(db, now, call=api, config=llm_config):
-    """Work that does not wait for new lookups: the study reminder and leech hints."""
+    """Work that does not wait for new lookups: reminder, word-list cards, leech hints."""
     remind(db, now, call)
     settings = config()
-    if not settings:
-        return
     try:
-        if call('getActiveProfile') == PROFILE:
+        if call('getActiveProfile') != PROFILE:
+            return
+        if WORDLIST_DECK:
+            style_wordlist(call)
+        if settings:
             coach_leeches(call, settings, now)
+            if WORDLIST_DECK:
+                enrich_wordlist(call, settings, now)
     except AnkiUnavailable:
         pass  # Anki is closed; try again on the next scan.
 
@@ -842,9 +905,9 @@ def main():
         try:
             # Runs even when the scan above failed, e.g. with Anki closed.
             tend(db, time.time())
-            report('Reminder and leech hints', None)
+            report('Background card work', None)
         except Exception as exc:
-            report('Reminder and leech hints', f'Reminder or leech hints failed: {exc}')
+            report('Background card work', f'Reminder, word-list or leech work failed: {exc}')
         if args.once:
             break
         time.sleep(POLL_SECONDS)

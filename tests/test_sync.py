@@ -373,6 +373,13 @@ class TierTests(unittest.TestCase):
         self.assertIn('{{Hint}}', sides['Front'])
         self.assertNotIn('Usage', sides['Back'])
         self.assertIn(sync.STYLE_VERSION, state['css'])
+        # The back is the lookup card's, so every field it names is added first.
+        added = [p['fieldName'] for a, p in calls if a == 'modelFieldAdd']
+        self.assertEqual(added, sync.WORDLIST_RICH_FIELDS)
+        self.assertLess(max(i for i, c in enumerate(calls) if c[0] == 'modelFieldAdd'),
+                        next(i for i, c in enumerate(calls) if c[0] == 'updateModelTemplates'))
+        for name in ('Roots', 'Mnemonic', 'Examples', 'Phonetic', 'Meaning'):
+            self.assertIn('{{' + name + '}}', sides['Back'])
 
     def test_wordlist_without_audio_field_is_left_alone(self):
         def anki(action, **params):
@@ -501,6 +508,81 @@ class LeechTests(unittest.TestCase):
         calls.clear()
         sync.coach_leeches(anki, {}, 200, generate)
         self.assertEqual(calls[1][1]['notes'], [7])  # note 8 waits until its retry time
+
+
+class WordListTests(unittest.TestCase):
+    def setUp(self):
+        sync._wordlist_retry.clear()
+        self.calls, self.tagged = [], []
+        self.notes = {
+            1: {'Word': 'hobby', 'Meaning': 'n. 爱好', 'Hint': ''},
+            2: {'Word': 'like', 'Meaning': 'prep. 像', 'Hint': 'similar'},
+            3: {'Word': 'a, an', 'Meaning': 'art. 一', 'Hint': ''},
+            4: {'Word': 'o’clock', 'Meaning': 'adv. 点钟', 'Hint': ''},
+        }
+        self.phases = {'-is:new -is:suspended': [1], '-is:suspended': [1, 2, 3], '': [1, 2, 3, 4]}
+
+    def anki(self, action, **params):
+        self.calls.append((action, params))
+        if action == 'addTags':
+            self.tagged += params['notes']
+        if action == 'findNotes':
+            query = params['query']
+            self.assertIn('-tag:easydict-rich -tag:in-easydict', query)
+            phase = query.split('-tag:in-easydict')[1].strip()
+            return [n for n in self.phases[phase] if n not in self.tagged]
+        if action == 'notesInfo':
+            return [{'noteId': n, 'fields': {k: {'value': v} for k, v in self.notes[n].items()}}
+                    for n in params['notes']]
+
+    def run_enrich(self, fetch, generate=None, now=100):
+        generate = generate or (lambda word, gloss, config: {'lemma': word, 'Roots': 'r:' + word, 'Mnemonic': gloss})
+        with patch.object(sync, 'WORDLIST_DECK', 'Parent::Oxford'):
+            sync.enrich_wordlist(self.anki, {}, now, fetch, generate)
+        return {p['note']['id']: p['note']['fields'] for a, p in self.calls if a == 'updateNoteFields'}
+
+    def test_notes_get_dictionary_entry_and_hints_in_study_order(self):
+        looked = []
+        def fetch(word):
+            looked.append(word)
+            if word == "o'clock":
+                raise ValueError('Youdao response has no "ec" entry')
+            return {'Definition': 'def:' + word, 'Examples': 'ex:' + word}
+        updates = self.run_enrich(fetch)
+        self.assertEqual(looked, ['hobby', 'like', 'a', "o'clock"])
+        self.assertEqual(updates[1], {'Definition': 'def:hobby', 'Examples': 'ex:hobby',
+                                      'Roots': 'r:hobby', 'Mnemonic': 'n. 爱好'})
+        self.assertNotIn('Definition', updates[2])  # One sense of "like": keep the list's meaning.
+        self.assertEqual(updates[2]['Examples'], 'ex:like')
+        self.assertEqual(updates[4], {'Roots': "r:o'clock", 'Mnemonic': 'adv. 点钟'})
+        self.assertEqual(self.tagged, [1, 2, 3, 4])
+
+    def test_service_failure_waits_an_hour_without_tagging(self):
+        def fetch(word):
+            if word == 'like':
+                raise RuntimeError('Youdao unreachable: timed out')
+            return {}
+        with self.assertLogs(level='WARNING'):
+            self.run_enrich(fetch)
+        self.assertEqual(self.tagged, [1, 3, 4])
+        self.calls.clear()
+        self.run_enrich(lambda word: self.fail('note 2 waits'), now=200)
+        self.assertEqual(self.calls[-1][0], 'findNotes')
+
+    def test_budget_stops_the_backfill(self):
+        with patch.object(sync.time, 'monotonic', side_effect=[0, 0, 500, 500, 500]):
+            updates = self.run_enrich(lambda word: {})
+        self.assertEqual(list(updates), [1])
+
+    def test_leech_hints_cover_word_list_notes(self):
+        queries = []
+        def anki(action, **params):
+            if action == 'findNotes':
+                queries.append(params['query'])
+            return []
+        with patch.object(sync, 'WORDLIST_DECK', 'Parent::Oxford'):
+            sync.coach_leeches(anki, {}, 100)
+        self.assertIn('OR deck:"Parent::Oxford"', queries[0])
 
 
 class ReminderTests(unittest.TestCase):

@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>用耳朵再筛一遍</title>
+<style>
+:root {
+  --paper: #F3F6F8;
+  --ink: #1F2B37;
+  --pencil: #5F6B77;
+  --pen: #2747B8;
+  --rule: #D6DEE6;
+  --gutter: clamp(1rem, 4vw, 3rem);
+  --serif: Charter, "Iowan Old Style", "Songti SC", Georgia, serif;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--paper);
+  color: var(--ink);
+  font: 16px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+}
+button { font: inherit; color: inherit; cursor: pointer; }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--pen); outline-offset: 3px; }
+
+header { border-bottom: 1px solid var(--rule); padding: 1.25rem var(--gutter) 1rem; }
+.head { max-width: 40rem; margin: 0 auto; }
+h1 { font-family: var(--serif); font-weight: 700; font-size: clamp(1.5rem, 3vw, 2rem); line-height: 1.2; margin: 0; }
+.lede { color: var(--pencil); margin: .35rem 0 0; }
+.lede a { color: var(--pen); text-underline-offset: 3px; }
+
+main { flex: 1; width: 100%; max-width: calc(40rem + 2 * var(--gutter)); margin: 0 auto; padding: 1.5rem var(--gutter) 2rem; }
+.progress { display: flex; justify-content: space-between; gap: 1rem; color: var(--pencil); font-size: .875rem; font-variant-numeric: tabular-nums; }
+.meter { height: 3px; background: var(--rule); border-radius: 2px; margin: .5rem 0 0; overflow: hidden; }
+.meter span { display: block; height: 100%; width: 0; background: var(--ink); transition: width .3s; }
+
+.stage { display: flex; flex-direction: column; align-items: center; text-align: center; padding: clamp(2rem, 8vh, 4.5rem) 0 2rem; }
+/* The one bold element: a speaker that rings while the word is spoken. */
+.speaker {
+  position: relative;
+  width: 7.5rem;
+  height: 7.5rem;
+  border-radius: 50%;
+  border: 1.5px solid var(--ink);
+  background: #fff;
+  display: grid;
+  place-items: center;
+}
+.speaker svg { width: 2.6rem; height: 2.6rem; fill: var(--ink); }
+.speaker::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 50%;
+  border: 1.5px solid var(--pen);
+  opacity: 0;
+}
+.speaker.playing::after { animation: ring .9s ease-out infinite; }
+@keyframes ring { from { opacity: .7; transform: scale(1); } to { opacity: 0; transform: scale(1.45); } }
+.cue { color: var(--pencil); margin: 1.25rem 0 0; min-height: 1.55em; }
+
+.answer { min-height: 8.5rem; margin-top: 1.25rem; }
+.answer[hidden] { display: block; visibility: hidden; }
+.word { font-family: var(--serif); font-size: clamp(2.25rem, 7vw, 3.25rem); line-height: 1.1; margin: 0; }
+.usage { color: var(--pencil); font-size: .875rem; margin: .4rem 0 0; }
+.meaning { margin: .5rem auto 0; max-width: 30em; }
+
+.actions { display: flex; justify-content: center; gap: .75rem; flex-wrap: wrap; }
+.btn { min-width: 9.5rem; padding: .75rem 1.25rem; border-radius: 8px; border: 1px solid var(--ink); background: transparent; font-weight: 600; }
+.btn.primary { background: var(--pen); border-color: var(--pen); color: #fff; }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn kbd { font: inherit; font-weight: 400; opacity: .7; margin-left: .4rem; }
+
+.keys { display: flex; justify-content: center; gap: 1.25rem; flex-wrap: wrap; color: var(--pencil); font-size: .8125rem; margin-top: 1.25rem; }
+.keys kbd { font: inherit; background: #fff; color: var(--ink); border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 4px; padding: 0 .35rem; margin-right: .3rem; }
+.undo { background: none; border: 0; padding: 0; color: var(--pen); text-decoration: underline; text-underline-offset: 3px; }
+.undo:disabled { color: var(--pencil); text-decoration: none; cursor: default; }
+
+.notice { text-align: center; padding: 3rem 0; color: var(--pencil); }
+.notice strong { display: block; font-family: var(--serif); font-size: 1.5rem; color: var(--ink); font-weight: 700; margin-bottom: .5rem; }
+
+.toast {
+  position: fixed; left: 50%; bottom: 2rem; z-index: 3;
+  transform: translate(-50%, .5rem);
+  background: var(--ink); color: #fff; padding: .6rem 1rem; border-radius: 6px;
+  opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s;
+}
+.toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+@media (max-width: 640px) { .keys { display: none; } .btn { flex: 1; min-width: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .speaker.playing::after { animation: none; opacity: .7; }
+  .meter span, .toast { transition: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="head">
+    <h1>用耳朵再筛一遍</h1>
+    <p class="lede">这些词你看着认识。现在只听发音：能马上听出是哪个词、知道意思，才算听出来了。没听出的词会回到 Anki，变成听音卡。<a href="/">回到按拼写筛选</a></p>
+  </div>
+</header>
+
+<main id="main">
+  <div class="progress"><span id="position"></span><span id="tally"></span></div>
+  <div class="meter"><span id="meter"></span></div>
+
+  <section class="stage" aria-live="polite">
+    <button id="speaker" class="speaker" type="button" aria-label="再听一遍" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 8v8a4.5 4.5 0 0 0 2.5-4zM14 3.2v2.1a7 7 0 0 1 0 13.4v2.1a9 9 0 0 0 0-17.6z"/></svg>
+    </button>
+    <p id="cue" class="cue">读取中…</p>
+    <div id="answer" class="answer" hidden>
+      <p id="word" class="word"></p>
+      <p id="usage" class="usage"></p>
+      <p id="meaning" class="meaning"></p>
+    </div>
+  </section>
+
+  <div class="actions" id="actions">
+    <button id="start" class="btn primary" type="button" disabled>开始<kbd>空格</kbd></button>
+  </div>
+  <div class="keys" aria-hidden="true">
+    <span><kbd>R</kbd>再听一遍</span>
+    <span><kbd>空格</kbd>看答案</span>
+    <span><kbd>F</kbd>没听出</span>
+    <span><kbd>J</kbd>听出来了</span>
+    <span><kbd>Z</kbd><button id="undo" class="undo" type="button" disabled>撤销上一个</button></span>
+  </div>
+</main>
+<div id="toast" class="toast" role="status"></div>
+
+<script>
+const CONFIG = __CONFIG__;
+const $ = (id) => document.getElementById(id);
+
+let queue = [];       // known words with audio not yet checked by ear, A1 first
+let total = 0;
+let index = 0;
+let revealed = false;
+let busy = false;
+let last = null;      // { item, heard } for undo
+let tally = { heard: 0, missed: 0 };
+let audio = null;
+let toastTimer = null;
+
+function toast(message) {
+  $('toast').textContent = message;
+  $('toast').classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('toast').classList.remove('show'), 3200);
+}
+
+async function load() {
+  try {
+    const response = await fetch('/api/words');
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || '读取失败');
+    queue = data.items.filter((item) => item.known && !item.heard && item.audio);
+    total = queue.length;
+    if (!total) return finish('没有要听的词了', '已标“认识”的词都听过一遍了。');
+    $('cue').textContent = `共 ${total} 个词。按开始后自动播放第一个。`;
+    $('start').disabled = false;
+    $('start').onclick = begin;
+    $('start').focus();
+    updateProgress();
+  } catch (error) {
+    finish('读不到词表', error.message === 'Failed to fetch' ? '本页的服务已停止。在终端重新运行 python3 screen_known.py --listen。' : error.message);
+  }
+}
+
+function begin() {
+  $('actions').replaceChildren(button('reveal', '看答案', '空格', reveal, true));
+  $('speaker').disabled = false;
+  show();
+}
+// Replay without keeping focus, so Space keeps meaning "show the answer".
+$('speaker').onclick = () => { play(); $('speaker').blur(); };
+
+function button(id, label, key, onclick, primary) {
+  const node = document.createElement('button');
+  node.id = id;
+  node.type = 'button';
+  node.className = 'btn' + (primary ? ' primary' : '');
+  node.innerHTML = `${label}<kbd>${key}</kbd>`;
+  node.onclick = onclick;
+  return node;
+}
+
+function show() {
+  const item = queue[index];
+  if (!item) return finish('这一轮听完了', `听出来 ${tally.heard} 个，没听出 ${tally.missed} 个。没听出的词已经放回 Anki，会以听音卡出现。`);
+  revealed = false;
+  $('answer').hidden = true;
+  $('cue').textContent = '听，想它的意思';
+  $('actions').replaceChildren(button('reveal', '看答案', '空格', reveal, true));
+  updateProgress();
+  play();
+}
+
+function play() {
+  const item = queue[index];
+  if (!item) return;
+  if (audio) audio.pause();
+  audio = new Audio('/media/' + encodeURIComponent(item.audio));
+  $('speaker').classList.add('playing');
+  const stop = () => $('speaker').classList.remove('playing');
+  audio.onended = stop;
+  audio.onerror = stop;
+  audio.play().catch(() => { stop(); toast('播放失败：Anki 里找不到这个音频文件'); });
+}
+
+function reveal() {
+  const item = queue[index];
+  if (!item || revealed) return;
+  revealed = true;
+  $('word').textContent = item.word;
+  $('usage').textContent = item.usage;
+  $('meaning').textContent = item.meaning;
+  $('answer').hidden = false;
+  $('cue').textContent = '刚才听出来了吗？';
+  $('actions').replaceChildren(
+    button('missed', '没听出', 'F', () => judge(false)),
+    button('heard', '听出来了', 'J', () => judge(true), true));
+}
+
+async function send(body) {
+  const response = await fetch('/api/listen', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Token': CONFIG.token },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || '保存失败');
+}
+
+async function judge(heard) {
+  const item = queue[index];
+  if (!item || !revealed || busy) return;
+  busy = true;
+  try {
+    await send({ id: item.id, heard });
+    tally[heard ? 'heard' : 'missed'] += 1;
+    last = { item, heard };
+    $('undo').disabled = false;
+    index += 1;
+    show();
+  } catch (error) {
+    toast(error.message === 'Failed to fetch' ? '没保存上：本页的服务已停止' : '没保存上：' + error.message);
+  } finally {
+    busy = false;
+  }
+}
+
+async function undo() {
+  if (!last || busy) return;
+  busy = true;
+  try {
+    await send({ id: last.item.id, heard: last.heard, undo: true });
+    tally[last.heard ? 'heard' : 'missed'] -= 1;
+    index -= 1;
+    queue[index] = last.item;
+    last = null;
+    $('undo').disabled = true;
+    $('speaker').disabled = false;
+    show();
+    toast('已撤销，再听一遍');
+  } catch (error) {
+    toast('撤销失败：' + error.message);
+  } finally {
+    busy = false;
+  }
+}
+$('undo').onclick = undo;
+
+function updateProgress() {
+  const item = queue[index];
+  $('position').textContent = item ? `${item.level} · 第 ${index + 1} / ${total} 个` : `${total} / ${total}`;
+  $('tally').textContent = `听出来 ${tally.heard} · 没听出 ${tally.missed}`;
+  $('meter').style.width = total ? `${(index / total) * 100}%` : '0';
+}
+
+function finish(title, message) {
+  if (audio) audio.pause();
+  $('speaker').disabled = true;
+  $('speaker').classList.remove('playing');
+  $('answer').hidden = true;
+  $('cue').textContent = '';
+  const box = document.createElement('div');
+  box.className = 'notice';
+  const strong = document.createElement('strong');
+  strong.textContent = title;
+  const text = document.createElement('p');
+  text.textContent = message;
+  box.append(strong, text);
+  $('actions').replaceChildren(box);
+  updateProgress();
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  const key = event.key.toLowerCase();
+  // A focused button already answers Space and Enter itself.
+  if ((key === ' ' || key === 'enter') && event.target.tagName === 'BUTTON') return;
+  if (key === ' ' || key === 'enter') {
+    if ($('start') && !$('start').disabled) { event.preventDefault(); begin(); }
+    else if ($('reveal')) { event.preventDefault(); reveal(); }
+  } else if (key === 'r') play();
+  else if ((key === 'f' || key === '1') && revealed) judge(false);
+  else if ((key === 'j' || key === '2') && revealed) judge(true);
+  else if (key === 'z') undo();
+});
+
+load();
+</script>
+</body>
+</html>

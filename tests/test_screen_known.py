@@ -53,5 +53,36 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class ListenTests(unittest.TestCase):
+    def test_heard_flag_comes_from_tags(self):
+        items, _ = screen_known.build_items([note(1, 'pig', tags=['known', 'Heard']), note(2, 'cow', tags=['known'])], set())
+        self.assertEqual([(i['word'], i['heard']) for i in items], [('cow', False), ('pig', True)])
+
+    def test_missed_word_returns_to_study_and_undo_restores_it(self):
+        calls = []
+        def anki(action, **params):
+            calls.append((action, params))
+            if action == 'findCards':
+                return [50]
+        screen_known.mark_heard(anki, 5, heard=False)
+        self.assertEqual(calls, [('removeTags', {'notes': [5], 'tags': 'known'}),
+                                 ('addTags', {'notes': [5], 'tags': 'aural'}),
+                                 ('findCards', {'query': 'nid:5'}),
+                                 ('unsuspend', {'cards': [50]})])
+        calls.clear()
+        screen_known.mark_heard(anki, 5, heard=False, undo=True)
+        self.assertEqual(calls, [('removeTags', {'notes': [5], 'tags': 'aural'}),
+                                 ('addTags', {'notes': [5], 'tags': 'known'}),
+                                 ('findCards', {'query': 'nid:5'}),
+                                 ('suspend', {'cards': [50]})])
+
+    def test_heard_word_is_tagged_and_undo_untags(self):
+        calls = []
+        screen_known.mark_heard(lambda action, **params: calls.append((action, params)), 5, heard=True)
+        screen_known.mark_heard(lambda action, **params: calls.append((action, params)), 5, heard=True, undo=True)
+        self.assertEqual(calls, [('addTags', {'notes': [5], 'tags': 'heard'}),
+                                 ('removeTags', {'notes': [5], 'tags': 'heard'})])
+
+
 if __name__ == '__main__':
     unittest.main()

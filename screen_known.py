@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""A local page for crossing out words you already know in a premade Anki deck.
+"""Local pages for screening a premade Anki deck.
 
-Crossed-out notes are tagged `known` and suspended; un-crossing restores them.
+`/` crosses out words you know by sight: those notes are tagged `known` and suspended.
+`/listen` replays the known words by sound only: words you cannot place go back into
+study (tag `aural`), words you can are tagged `heard` and not asked again.
 Needs Anki open with AnkiConnect. Only listens on 127.0.0.1.
 """
 import argparse
@@ -17,8 +19,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from sync import AnkiUnavailable, api
 
 KNOWN_TAG = 'known'
+HEARD_TAG = 'heard'
+AURAL_TAG = 'aural'
 LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2']
 PAGE = pathlib.Path(__file__).with_name('screen_known.html')
+LISTEN_PAGE = pathlib.Path(__file__).with_name('screen_listen.html')
 
 
 def text(value):
@@ -32,14 +37,15 @@ def build_items(notes, suspended):
     for item in notes:
         fields = item['fields']
         value = lambda name: fields.get(name, {}).get('value', '')
-        known = KNOWN_TAG in (tag.lower() for tag in item.get('tags', []))
+        tags = {tag.lower() for tag in item.get('tags', [])}
+        known = KNOWN_TAG in tags
         if not known and any(card in suspended for card in item.get('cards', [])):
             hidden += 1  # e.g. tagged in-easydict: the lookup deck already teaches it.
             continue
         sound = re.search(r'\[sound:([^\]]+)\]', value('Audio'))
         items.append({'id': item['noteId'], 'word': text(value('Word')), 'meaning': text(value('Meaning')),
                       'usage': text(value('Usage')), 'level': text(value('Level')) or '其他',
-                      'audio': sound[1] if sound else '', 'known': known})
+                      'audio': sound[1] if sound else '', 'known': known, 'heard': HEARD_TAG in tags})
     rank = lambda level: LEVELS.index(level) if level in LEVELS else len(LEVELS)
     items.sort(key=lambda i: (rank(i['level']), i['word'].lower()))
     return items, hidden
@@ -56,6 +62,21 @@ def apply_changes(call, known, unknown, allowed):
         call('removeTags', notes=unknown, tags=KNOWN_TAG)
         call('unsuspend', cards=cards(unknown))
     return len(known), len(unknown)
+
+
+def mark_heard(call, note_id, heard, undo=False):
+    """Record one listening check of a known word; undo reverses the previous call."""
+    cards = lambda: call('findCards', query=f'nid:{note_id}')
+    if heard:
+        call('removeTags' if undo else 'addTags', notes=[note_id], tags=HEARD_TAG)
+    elif undo:
+        call('removeTags', notes=[note_id], tags=AURAL_TAG)
+        call('addTags', notes=[note_id], tags=KNOWN_TAG)
+        call('suspend', cards=cards())
+    else:
+        call('removeTags', notes=[note_id], tags=KNOWN_TAG)
+        call('addTags', notes=[note_id], tags=AURAL_TAG)
+        call('unsuspend', cards=cards())
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -92,8 +113,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.trusted_host():
             return
-        if self.path == '/':
-            page = PAGE.read_text(encoding='utf-8')
+        if self.path in ('/', '/listen'):
+            page = (PAGE if self.path == '/' else LISTEN_PAGE).read_text(encoding='utf-8')
             config = json.dumps({'deck': self.deck, 'token': self.token}, ensure_ascii=False).replace('<', '\\u003c')
             page = page.replace('__CONFIG__', config)
             self.reply(200, page.encode(), 'text/html; charset=utf-8')
@@ -124,16 +145,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.trusted_host():
             return
-        if self.path != '/api/apply' or not secrets.compare_digest(self.headers.get('X-Token', ''), self.token):
+        if (self.path not in ('/api/apply', '/api/listen')
+                or not secrets.compare_digest(self.headers.get('X-Token', ''), self.token)):
             return self.reply(403, {'error': 'Reload the page and try again.'})
         try:
             body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
         except ValueError:
             return self.reply(400, {'error': 'Invalid JSON'})
-        def work():
+        def apply():
             known, unknown = apply_changes(api, body.get('known', []), body.get('unknown', []), self.allowed)
             self.reply(200, {'known': known, 'unknown': unknown})
-        self.guarded(work)
+        def listen():
+            note_id = body.get('id')
+            if not isinstance(note_id, int) or note_id not in self.allowed:
+                return self.reply(400, {'error': 'Unknown word; reload the page.'})
+            mark_heard(api, note_id, bool(body.get('heard')), bool(body.get('undo')))
+            self.reply(200, {'ok': True})
+        self.guarded(apply if self.path == '/api/apply' else listen)
 
 
 def main():
@@ -141,10 +169,11 @@ def main():
     parser.add_argument('--deck', default='英语::Oxford 3000', help='deck whose notes have Word / Meaning / Level fields')
     parser.add_argument('--port', type=int, default=8767)
     parser.add_argument('--no-open', action='store_true', help='do not open a browser')
+    parser.add_argument('--listen', action='store_true', help='open the listening check of known words')
     args = parser.parse_args()
     Handler.deck, Handler.token = args.deck, secrets.token_urlsafe(24)
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
-    url = f'http://127.0.0.1:{args.port}/'
+    url = f'http://127.0.0.1:{args.port}/' + ('listen' if args.listen else '')
     print(f'Screening {args.deck!r} at {url}  (Ctrl+C to stop)')
     if not args.no_open:
         webbrowser.open(url)

@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -46,7 +47,13 @@ def main():
     parser.add_argument('--voice', default='Samantha', help='macOS say voice')
     parser.add_argument('--wordlist-deck', default='',
                         help='premade word-list deck (notes with a Word field); its copy of a looked-up word is suspended')
+    parser.add_argument('--remind-at', default='21:00',
+                        help='local time HH:MM for a daily alert while cards are left; "off" disables it')
     args = parser.parse_args()
+    if args.remind_at == 'off':
+        args.remind_at = ''
+    elif not re.fullmatch(r'([01][0-9]|2[0-3]):[0-5][0-9]', args.remind_at):
+        parser.error('--remind-at must look like 21:00, or be "off"')
     if sys.platform != 'darwin':
         parser.error('this integration currently requires macOS')
     if args.interval < 60:
@@ -84,6 +91,7 @@ def main():
         'EASYDICT_ANKI_VOICE': args.voice,
         'EASYDICT_ANKI_FFMPEG': ffmpeg,
         'EASYDICT_ANKI_WORDLIST_DECK': args.wordlist_deck,
+        'EASYDICT_ANKI_REMIND_AT': args.remind_at,
     }
     spec = {
         'Label': LABEL,

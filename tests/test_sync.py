@@ -5,6 +5,7 @@ import subprocess
 import urllib.error
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -399,6 +400,150 @@ class TierTests(unittest.TestCase):
             with patch.object(sync, 'RANKS', {}), self.assertLogs(level='WARNING') as logs:
                 sync.sync(db, 100, anki, config=lambda: None)
             self.assertTrue(any('word_frequency.txt' in line for line in logs.output))
+
+
+class AudioSourceTests(unittest.TestCase):
+    def test_youdao_audio_is_preferred_and_missing_words_fall_back_to_speech(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = pathlib.Path(directory)
+            class Reply(io.BytesIO):
+                headers = type('H', (), {'get_content_type': staticmethod(lambda: 'audio/mpeg')})()
+                def __enter__(self): return self
+                def __exit__(self, *exc): return False
+            with patch.object(sync.urllib.request, 'urlopen', return_value=Reply(b'x' * 2000)) as opened:
+                path = sync.youdao_audio('gas', folder)
+                self.assertTrue(path.name.startswith('easydict_yd_'))
+                self.assertEqual(sync.youdao_audio('gas', folder), path)  # cached
+                self.assertEqual(opened.call_count, 1)
+            missing = urllib.error.HTTPError('u', 500, 'no audio', {}, None)
+            with patch.object(sync.urllib.request, 'urlopen', side_effect=missing):
+                self.assertIsNone(sync.youdao_audio('xyzzy', folder))
+            with patch.object(sync.urllib.request, 'urlopen', side_effect=urllib.error.URLError('offline')):
+                with self.assertRaises(RuntimeError):
+                    sync.youdao_audio('other', folder)
+            with patch.object(sync, 'ROOT', folder), patch.object(sync, 'youdao_audio', return_value=None), \
+                    patch.object(sync, 'speak', return_value=folder / 'spoken.mp3') as spoken:
+                self.assertEqual(sync.make_audio('xyzzy'), folder / 'spoken.mp3')
+                spoken.assert_called_once()
+
+    @patch.object(sync, 'RANKS', {})
+    def test_synthesized_audio_is_replaced_but_other_audio_is_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = sync.connect(pathlib.Path(directory) / 'queue.sqlite3')
+            for word, note in (('gas', 1), ('fee', 2)):
+                db.execute('INSERT INTO words(word,meaning,seen,note_id) VALUES (?,?,?,?)', (word, '义', 1, note))
+            db.commit()
+            audio = {1: '[sound:easydict_0123456789abcdef01234567.mp3]', 2: '[sound:mine.mp3]'}
+            updates = []
+            def anki(action, **params):
+                if action == 'notesInfo':
+                    note = params['notes'][0]
+                    return [{'fields': {'Audio': {'value': audio[note]}, 'Listen': {'value': audio[note] if note == 1 else ''}}}]
+                if action == 'storeMediaFile':
+                    return params['filename']
+                if action == 'updateNoteFields':
+                    updates.append(params['note'])
+            sync.attach_audio(db, 100, anki, lambda word: pathlib.Path('easydict_yd_' + word + '.mp3'))
+            self.assertEqual(updates, [{'id': 1, 'fields': {'Audio': '[sound:easydict_yd_gas.mp3]',
+                                                            'Listen': '[sound:easydict_yd_gas.mp3]'}}])
+
+    def test_queue_from_v3_redoes_audio_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'queue.sqlite3'
+            db = sync.connect(path)
+            db.execute('INSERT INTO words(word,meaning,seen,note_id,audio_done) VALUES (?,?,?,?,1)', ('gas', '气', 1, 5))
+            db.execute('PRAGMA user_version=3')
+            db.commit()
+            db.close()
+            self.assertEqual(sync.connect(path).execute('SELECT audio_done FROM words').fetchone(), (0,))
+            db = sync.connect(path)
+            db.execute('UPDATE words SET audio_done=1')
+            db.commit()
+            self.assertEqual(sync.connect(path).execute('SELECT audio_done FROM words').fetchone(), (1,))
+
+
+class CardTemplateTests(unittest.TestCase):
+    def test_extra_sections_start_collapsed_and_contrast_shows(self):
+        self.assertNotIn(' open>', sync.DETAILS)
+        self.assertIn('{{Contrast}}', sync.DETAILS)
+        self.assertIn('Contrast', sync.RICH_FIELDS)
+
+
+class LeechTests(unittest.TestCase):
+    def test_parse_leech_escapes_and_highlights_the_word(self):
+        fields = sync.parse_leech('{"contrast": "≠ proprietor <b>", "example": "A proprietary API.", '
+                                  '"translation": "专有 API"}', 'proprietary')
+        self.assertIn('&lt;b&gt;', fields['Contrast'])
+        self.assertIn('<b>proprietary</b>', fields['Contrast'])
+        with self.assertRaises(ValueError):
+            sync.parse_leech('{"example": "x"}', 'word')
+
+    def test_leeches_get_one_hint_and_failures_wait_an_hour(self):
+        calls = []
+        def anki(action, **params):
+            calls.append((action, params))
+            if action == 'findNotes':
+                return [7, 8]
+            if action == 'notesInfo':
+                return [{'noteId': n, 'fields': {'Word': {'value': f'w{n}'}, 'Meaning': {'value': '义'}}}
+                        for n in params['notes']]
+        def generate(word, gloss, config):
+            if word == 'w8':
+                raise RuntimeError('LLM down')
+            return {'Contrast': 'hint for ' + word}
+        sync._leech_retry.clear()
+        with self.assertLogs(level='WARNING'):
+            sync.coach_leeches(anki, {}, 100, generate)
+        self.assertIn(('updateNoteFields', {'note': {'id': 7, 'fields': {'Contrast': 'hint for w7'}}}), calls)
+        self.assertIn(('addTags', {'notes': [7], 'tags': 'leech-hint'}), calls)
+        self.assertNotIn(('addTags', {'notes': [8], 'tags': 'leech-hint'}), calls)
+        self.assertIn('-tag:leech-hint', calls[0][1]['query'])
+        calls.clear()
+        sync.coach_leeches(anki, {}, 200, generate)
+        self.assertEqual(calls[1][1]['notes'], [7])  # note 8 waits until its retry time
+
+
+class ReminderTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.db = sync.connect(pathlib.Path(self.directory.name) / 'queue.sqlite3')
+        self.alerts = []
+
+    def tearDown(self):
+        self.db.close()
+        self.directory.cleanup()
+
+    def at(self, hour, day=14):
+        return time.mktime((2026, 12, day, hour, 5, 0, 0, 0, -1))
+
+    def remind(self, now, stats):
+        def anki(action, **params):
+            if stats is None:
+                raise sync.AnkiUnavailable('closed')
+            return {'1': stats}
+        with patch.object(sync, 'REMIND_AT', '21:00'):
+            sync.remind(self.db, now, anki, self.alerts.append)
+
+    def test_alerts_once_a_day_after_the_set_time_while_cards_are_left(self):
+        left = {'new_count': 5, 'learn_count': 1, 'review_count': 10}
+        self.remind(self.at(20), left)
+        self.assertEqual(self.alerts, [])
+        self.remind(self.at(21), left)
+        self.remind(self.at(22), left)
+        self.assertEqual(self.alerts, ['今天还有 16 张卡没背（复习 11，新卡 5）。'])
+        self.remind(self.at(21, day=15), left)
+        self.assertEqual(len(self.alerts), 2)
+
+    def test_finished_day_is_quiet_and_closed_anki_still_gets_a_nudge(self):
+        self.remind(self.at(21), {'new_count': 0, 'learn_count': 0, 'review_count': 0})
+        self.remind(self.at(23), {'new_count': 3, 'learn_count': 0, 'review_count': 0})
+        self.assertEqual(self.alerts, [])
+        self.remind(self.at(21, day=15), None)
+        self.assertEqual(self.alerts, ['今天的单词背了吗？打开 Anki 看看。'])
+
+    def test_disabled_without_a_time(self):
+        sync.remind(self.db, self.at(23), lambda *a, **k: self.fail('no Anki call'), self.alerts.append)
+        self.assertEqual(self.alerts, [])
 
 
 class DependencyLogTests(unittest.TestCase):

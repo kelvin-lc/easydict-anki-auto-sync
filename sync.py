@@ -27,22 +27,26 @@ PROFILE = os.environ.get('EASYDICT_ANKI_PROFILE', 'User 1')
 POLL_SECONDS = int(os.environ.get('EASYDICT_ANKI_POLL_SECONDS', '300'))
 VOICE = os.environ.get('EASYDICT_ANKI_VOICE', 'Samantha')
 FFMPEG = os.environ.get('EASYDICT_ANKI_FFMPEG') or shutil.which('ffmpeg')
+# Local time (HH:MM) for a once-a-day alert while cards are left; empty disables it.
+REMIND_AT = os.environ.get('EASYDICT_ANKI_REMIND_AT', '')
+STUDY_DECK = DECK.split('::')[0]  # The parent deck you study from.
 # Optional premade list deck (e.g. Oxford 3000) whose notes have a Word field.
 WORDLIST_DECK = os.environ.get('EASYDICT_ANKI_WORDLIST_DECK', '')
 if POLL_SECONDS < 60:
     raise ValueError('EASYDICT_ANKI_POLL_SECONDS must be at least 60')
 RICH_FIELDS = ['Phonetic', 'Definition', 'Forms', 'Examples', 'Related', 'Source', 'Audio',
-               'Family', 'Roots', 'Mnemonic', 'Listen']
+               'Family', 'Roots', 'Mnemonic', 'Listen', 'Contrast']
 WORD = re.compile(r"[a-z]+(?:[-'][a-z]+)*")
 # Ranks 1..10000 from wordfreq; see THIRD_PARTY.md.
 FREQUENCY_FILE = pathlib.Path(__file__).with_name('word_frequency.txt')
 CORE_RANK, COMMON_RANK = 5000, 10000
 TIER_TAGS = 'freq-core freq-common freq-rare relookup wordlist'
 MATURE_DAYS = 21
+LEECH_HINT_TAG = 'leech-hint'
 RELOOKUP_SECONDS = 3600
 APPLE_EPOCH = 978307200  # Easydict timestamps count seconds from 2001-01-01.
 # Bump when CSS or templates change; existing note types are refreshed once.
-STYLE_VERSION = 'easydict-card-v4'
+STYLE_VERSION = 'easydict-card-v5'
 CSS = '''/* ''' + STYLE_VERSION + ''' */
 .card {
   --paper: #faf9f6;
@@ -86,6 +90,7 @@ h2 { margin: 16px 0 6px; }
 .memory { margin: 12px 0 4px; padding: 6px 12px; border-left: 3px solid var(--accent);
   background: var(--wash); border-radius: 0 6px 6px 0; font-size: 15px; line-height: 1.6; }
 .memory div + div { margin-top: 2px; }
+.memory .example { margin: 4px 0 0; font-size: 15px; }
 .label { display: inline-block; min-width: 2.6em; color: var(--accent); font-size: 13px; font-weight: 600; }
 .extra { border-top: 1px solid var(--rule); margin-top: 10px; }
 .extra + .extra { margin-top: 0; }
@@ -118,11 +123,12 @@ FRONT = '<div class="entry"><div class="word">{{Word}} {{Audio}}</div>{{#Phoneti
 DETAILS = '''<div class="entry"><hr id="answer">
 {{#Definition}}<div class="definitions">{{Definition}}</div>{{/Definition}}
 {{^Definition}}<div class="definitions">{{Meaning}}</div>{{/Definition}}
-{{#Roots}}<div class="memory"><div><span class="label">词根</span>{{Roots}}</div>{{#Mnemonic}}<div><span class="label">助记</span>{{Mnemonic}}</div>{{/Mnemonic}}</div>{{/Roots}}
+{{#Roots}}<div class="memory"><div><span class="label">词根</span>{{Roots}}</div>{{#Mnemonic}}<div><span class="label">助记</span>{{Mnemonic}}</div>{{/Mnemonic}}{{#Contrast}}<div><span class="label">辨析</span>{{Contrast}}</div>{{/Contrast}}</div>{{/Roots}}
+{{^Roots}}{{#Contrast}}<div class="memory"><div><span class="label">辨析</span>{{Contrast}}</div></div>{{/Contrast}}{{/Roots}}
 {{#Examples}}<h2>例句</h2>{{Examples}}{{/Examples}}
-{{#Forms}}<details class="extra" open><summary>词形变化</summary><div class="forms">{{Forms}}</div></details>{{/Forms}}
-{{#Family}}<details class="extra" open><summary>同根词</summary><div class="family">{{Family}}</div></details>{{/Family}}
-{{#Related}}<details class="extra" open><summary>近义词</summary><div class="related">{{Related}}</div></details>{{/Related}}
+{{#Forms}}<details class="extra"><summary>词形变化</summary><div class="forms">{{Forms}}</div></details>{{/Forms}}
+{{#Family}}<details class="extra"><summary>同根词</summary><div class="family">{{Family}}</div></details>{{/Family}}
+{{#Related}}<details class="extra"><summary>近义词</summary><div class="related">{{Related}}</div></details>{{/Related}}
 {{#Source}}<div class="source">{{Source}}</div>{{/Source}}</div>'''
 BACK = '{{FrontSide}}' + DETAILS
 # Generated only for notes whose Listen field holds audio (core-frequency words).
@@ -338,18 +344,71 @@ def parse_memory(content, word):
                 Roots=html.escape(roots), Mnemonic=html.escape(mnemonic))
 
 
-def memory_fields(word, gloss, config):
+def ask_llm(system, word, gloss, config):
     body = {'model': config['model'], 'temperature': 0.3, 'messages': [
-        {'role': 'system', 'content': MEMORY_PROMPT},
+        {'role': 'system', 'content': system},
         {'role': 'user', 'content': f'单词：{word}\n释义参考：{gloss}'}]}
     request = urllib.request.Request(config['url'], data=json.dumps(body).encode(), headers={
         'Content-Type': 'application/json', 'Authorization': 'Bearer ' + config['key']})
     data = fetch_json('LLM', request, 60)
     try:
-        content = data['choices'][0]['message']['content']
+        return data['choices'][0]['message']['content']
     except (KeyError, IndexError, TypeError) as exc:
         raise RuntimeError(f'LLM response format unexpected: {clip(json.dumps(data, ensure_ascii=False), 200)}') from exc
-    return parse_memory(content, word)
+
+
+def memory_fields(word, gloss, config):
+    return parse_memory(ask_llm(MEMORY_PROMPT, word, gloss, config), word)
+
+
+LEECH_PROMPT = """学习者在 Anki 里反复记不住下面这个英语单词。只输出一个 JSON 对象，不要代码块，只含三个键：
+"contrast"：先指出最容易和它混淆的 1～2 个英语单词（拼写或意思相近），用一句话说清区别，格式如「≠ proprietor（业主，-or 指人）：proprietary 是形容词，专有的」。没有明显易混词时，改为点出它的核心意思和最常见搭配。不超过 50 个汉字。
+"example"：一个简短、具体、有画面的英文例句，优先用软件开发或日常工作场景，不超过 15 个词。
+"translation"：例句的中文翻译。"""
+
+
+def parse_leech(content, word):
+    match = re.search(r'\{.*\}', re.sub(r'(?s)<think>.*?</think>', '', content), re.S)
+    try:
+        data = json.loads(match[0]) if match else {}
+    except ValueError as exc:
+        raise ValueError(f'LLM returned invalid JSON: {clip(content, 120)}') from exc
+    contrast, example = clip(data.get('contrast'), 70), clip(data.get('example'), 140)
+    if not contrast:
+        raise ValueError(f'LLM returned no contrast hint: {clip(content, 120)}')
+    esc = lambda value: html.escape(value, quote=False)
+    if example:
+        sentence = re.sub(r'(?i)\b(' + re.escape(word) + r'\w*)', r'<b>\1</b>', esc(example))
+        example = (f'<div class="example"><div>{sentence}</div>'
+                   f'<div class="translation">{esc(clip(data.get("translation"), 80))}</div></div>')
+    return {'Contrast': esc(contrast) + example}
+
+
+def leech_fields(word, gloss, config):
+    return parse_leech(ask_llm(LEECH_PROMPT, word, gloss, config), word)
+
+
+_leech_retry = {}
+
+
+def coach_leeches(call, config, now, generate=leech_fields):
+    """Anki tags a card `leech` after repeated lapses; add a look-alike contrast and a fresh example once."""
+    ids = call('findNotes', query=f'note:"{MODEL}" tag:leech -tag:{LEECH_HINT_TAG}') or []
+    ids = [i for i in ids if _leech_retry.get(i, 0) <= now][:3]
+    for note in call('notesInfo', notes=ids) if ids else []:
+        if not note or not note.get('fields'):
+            continue
+        value = lambda name: html.unescape(re.sub(r'<[^>]+>', ' ', note['fields'].get(name, {}).get('value', '')))
+        word = ' '.join(value('Word').split()).lower()
+        try:
+            fields = generate(word, clip(value('Definition') or value('Meaning'), 200), config)
+        except Exception as exc:
+            _leech_retry[note['noteId']] = now + 3600
+            logging.warning('Leech hint deferred for note %s: %s', note['noteId'], exc)
+            continue
+        call('updateNoteFields', note={'id': note['noteId'], 'fields': fields})
+        call('addTags', notes=[note['noteId']], tags=LEECH_HINT_TAG)
+        logging.info('Added leech hint to note %s', note['noteId'])
 
 
 def find_note(call, word):
@@ -405,12 +464,42 @@ def memorize(db, now, config, call=None, generate=memory_fields):
         db.commit()
 
 
+# Youdao's dictionary pronunciation (the one Easydict plays); 2 = American English.
+YOUDAO_VOICE = 'https://dict.youdao.com/dictvoice?type=2&audio='
+# Files this script synthesized with `say`; they are replaced once dictionary audio exists.
+SPOKEN_AUDIO = re.compile(r'\[sound:easydict_[0-9a-f]{24}\.mp3\]')
+
+
 def make_audio(word):
-    """Synthesize once locally; cache a small, portable MP3 for AnkiWeb."""
+    """Prefer a dictionary recording; synthesize locally when Youdao has none."""
     if not WORD.fullmatch(word):
         raise ValueError('Invalid audio word')
     directory = ROOT / 'audio'
     directory.mkdir(parents=True, exist_ok=True)
+    return youdao_audio(word, directory) or speak(word, directory)
+
+
+def youdao_audio(word, directory):
+    target = directory / f'easydict_yd_{hashlib.sha256(("youdao-us-v1:" + word).encode()).hexdigest()[:24]}.mp3'
+    if target.exists() and target.stat().st_size > 1000:
+        return target
+    try:
+        with urllib.request.urlopen(YOUDAO_VOICE + urllib.parse.quote(word), timeout=12) as response:
+            kind, data = response.headers.get_content_type(), response.read()
+    except urllib.error.HTTPError:
+        return None  # Youdao answers words outside its dictionary with an error.
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f'Youdao audio unreachable: {exc.reason}') from exc
+    if kind != 'audio/mpeg' or len(data) < 1000:
+        return None
+    partial = target.with_suffix('.part')
+    partial.write_bytes(data)
+    partial.replace(target)
+    return target
+
+
+def speak(word, directory):
+    """Synthesize once locally; cache a small, portable MP3 for AnkiWeb."""
     digest = hashlib.sha256((VOICE + '-mp3-v1:' + word).encode()).hexdigest()[:24]
     target = directory / f'easydict_{digest}.mp3'
     if target.exists() and target.stat().st_size > 100:
@@ -438,16 +527,19 @@ def attach_audio(db, now, call=None, generate=make_audio):
         try:
             notes = call('notesInfo', notes=[note_id])
             if notes and notes[0] and notes[0].get('fields'):
-                existing = notes[0]['fields'].get('Audio', {}).get('value', '')
-                if not existing:
+                value = lambda name: notes[0]['fields'].get(name, {}).get('value', '')
+                existing = value('Audio')
+                if not existing or SPOKEN_AUDIO.fullmatch(existing):
                     path = generate(word)
                     filename = call('storeMediaFile', filename=path.name, path=str(path))
                     if not filename or any(c in filename for c in '[]\r\n'):
                         raise ValueError('Invalid stored media filename')
-                    fields = {'Audio': f'[sound:{filename}]'}
-                    if tier(word) == 'core':
-                        fields['Listen'] = fields['Audio']
-                    call('updateNoteFields', note={'id': note_id, 'fields': fields})
+                    sound = f'[sound:{filename}]'
+                    if sound != existing:
+                        fields = {'Audio': sound}
+                        if tier(word) == 'core' or value('Listen'):
+                            fields['Listen'] = sound
+                        call('updateNoteFields', note={'id': note_id, 'fields': fields})
             db.execute('UPDATE words SET audio_done=1 WHERE word=?', (word,))
         except AnkiUnavailable:
             raise
@@ -516,6 +608,11 @@ def connect(path):
         # Bump when render_dictionary output changes; cached entries are refetched once.
         db.execute('UPDATE words SET rich_json=NULL, enriched=0, retry_at=0')
         db.execute('PRAGMA user_version=3')
+    if db.execute('PRAGMA user_version').fetchone()[0] < 4:
+        # Swap synthesized audio for Youdao's dictionary pronunciation once.
+        db.execute('UPDATE words SET audio_done=0, audio_retry_at=0')
+        db.execute('PRAGMA user_version=4')
+    db.execute('CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
     db.commit()
     return db
 
@@ -663,6 +760,56 @@ def sync(db, now, call=api, config=llm_config):
     return count
 
 
+def show_alert(message):
+    """A dismissible macOS alert that can open Anki; does not block the sync loop."""
+    quoted = '"' + message.replace('\\', '\\\\').replace('"', '\\"') + '"'
+    script = (f'set answer to display alert "背单词" message {quoted} '
+              'buttons {"稍后", "打开 Anki"} default button 2 giving up after 1800\n'
+              'if button returned of answer is "打开 Anki" then do shell script "open -a Anki"')
+    subprocess.Popen(['/usr/bin/osascript', '-e', script],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def remind(db, now, call=api, alert=show_alert):
+    """Once a day after REMIND_AT, say how many cards are left (or that Anki is closed)."""
+    if not REMIND_AT:
+        return
+    local = time.localtime(now)
+    if time.strftime('%H:%M', local) < REMIND_AT:
+        return
+    today = time.strftime('%Y-%m-%d', local)
+    if db.execute("SELECT value FROM state WHERE key='reminded'").fetchone() == (today,):
+        return
+    try:
+        stats = next(iter((call('getDeckStats', decks=[STUDY_DECK]) or {}).values()), None)
+    except AnkiUnavailable:
+        stats = None
+    if stats is None:
+        message = '今天的单词背了吗？打开 Anki 看看。'
+    else:
+        reviews = stats.get('review_count', 0) + stats.get('learn_count', 0)
+        fresh = stats.get('new_count', 0)
+        message = f'今天还有 {reviews + fresh} 张卡没背（复习 {reviews}，新卡 {fresh}）。' if reviews + fresh else ''
+    if message:
+        alert(message)
+        logging.info('Study reminder shown: %s', message)
+    db.execute("INSERT OR REPLACE INTO state(key,value) VALUES ('reminded',?)", (today,))
+    db.commit()
+
+
+def tend(db, now, call=api, config=llm_config):
+    """Work that does not wait for new lookups: the study reminder and leech hints."""
+    remind(db, now, call)
+    settings = config()
+    if not settings:
+        return
+    try:
+        if call('getActiveProfile') == PROFILE:
+            coach_leeches(call, settings, now)
+    except AnkiUnavailable:
+        pass  # Anki is closed; try again on the next scan.
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--once', action='store_true')
@@ -692,6 +839,12 @@ def main():
             if error != last_error:
                 logging.warning('%s', error)
                 last_error = error
+        try:
+            # Runs even when the scan above failed, e.g. with Anki closed.
+            tend(db, time.time())
+            report('Reminder and leech hints', None)
+        except Exception as exc:
+            report('Reminder and leech hints', f'Reminder or leech hints failed: {exc}')
         if args.once:
             break
         time.sleep(POLL_SECONDS)

@@ -43,6 +43,7 @@ main, .inspector-in { max-width: calc(72rem + 2 * var(--gutter)); margin-left: a
 .bar-top { display: flex; gap: 1rem 2rem; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
 h1 { font-family: var(--serif); font-weight: 700; font-size: clamp(1.5rem, 3vw, 2rem); line-height: 1.2; margin: 0; }
 .lede { color: var(--pencil); margin: .35rem 0 0; max-width: 34em; }
+.lede a { color: var(--pen); text-underline-offset: 3px; }
 .save {
   background: var(--pen);
   color: #fff;
@@ -182,7 +183,7 @@ kbd { font: inherit; background: #fff; color: var(--ink); border: 1px solid var(
   <div class="bar-top">
     <div>
       <h1>划掉一眼就认识的词</h1>
-      <p class="lede">看到英文能立刻想起中文意思，才划掉。要想一下的，留给 Anki 去教。</p>
+      <p class="lede">看到英文能立刻想起中文意思，才划掉。要想一下的，留给 Anki 去教。看着认识不等于听得出：划完后<a href="/listen">用耳朵再筛一遍</a>。</p>
     </div>
     <button id="save" class="save" type="button" disabled
             title="划掉的词会在 Anki 里暂停并打上 known 标签，以后不再出现">没有未保存的改动</button>

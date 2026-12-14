@@ -1,6 +1,6 @@
 # Easydict · Again / Good（可选）
 
-这个小型插件只对 `Easydict English-Chinese` 笔记类型生效，在 Anki 桌面版的复习界面保留 Again / Good，使用 Anki 原生的评分值 1 / 3。Hard / Easy 的键盘评分也会被阻止；其他笔记类型不受影响。默认快捷键仍为 `1` 和 `3`，空格仍按 Anki 的设置显示答案或评为 Good。
+这个小型插件只对 `Easydict English-Chinese` 笔记类型，以及被同步服务套用了同一样式的词表笔记类型（如 Oxford 3000，见主 README）生效，在 Anki 桌面版的复习界面保留 Again / Good，使用 Anki 原生的评分值 1 / 3。Hard / Easy 的键盘评分也会被阻止；其他笔记类型不受影响。默认快捷键仍为 `1` 和 `3`，空格仍按 Anki 的设置显示答案或评为 Good。
 
 它不更改 FSRS 算法、不修改已有复习记录，也不强制设置每日新词数量。已在 macOS Anki 26.9.3 上验证。AnkiWeb 不运行桌面插件，因此网页评分按钮仍由 AnkiWeb 控制。
 

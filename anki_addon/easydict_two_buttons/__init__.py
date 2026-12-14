@@ -1,11 +1,17 @@
-"""Keep native Again/Good ratings for Easydict notes on Anki desktop."""
+"""Keep native Again/Good ratings for Easydict-styled notes on Anki desktop."""
 from aqt import gui_hooks
 
 MODEL = 'Easydict English-Chinese'
+# sync.py writes this marker into the CSS of every note type it styles,
+# including the optional word-list deck (e.g. Oxford 3000).
+STYLE_MARK = 'easydict-card-'
 
 
 def is_easydict(card):
-    return card is not None and card.note().note_type()['name'] == MODEL
+    if card is None:
+        return False
+    model = card.note().note_type()
+    return model['name'] == MODEL or STYLE_MARK in model.get('css', '')
 
 
 def answer_buttons(buttons, reviewer, card):

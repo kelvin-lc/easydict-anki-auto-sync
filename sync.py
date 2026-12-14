@@ -130,6 +130,19 @@ LISTEN_FRONT = '{{#Listen}}<div class="entry"><div class="prompt">听音，回�
 LISTEN_BACK = FRONT + DETAILS
 TEMPLATES = {'英文 → 中文': {'Front': FRONT, 'Back': BACK},
              '听音 → 中文': {'Front': LISTEN_FRONT, 'Back': LISTEN_BACK}}
+WORDLIST_FIELDS = {'Word', 'Meaning', 'Audio'}
+
+
+def wordlist_templates(fields):
+    """Listening-only card for a premade list: its words also turn up in reading, so train the ear."""
+    optional = lambda name, markup: markup if name in fields else ''
+    hint = optional('Hint', '{{#Hint}}<div class="phonetic">{{Hint}}</div>{{/Hint}}')
+    usage = optional('Usage', '{{#Usage}}<div class="phonetic">{{Usage}}</div>{{/Usage}}')
+    front = ('<div class="entry">{{#Audio}}<div class="prompt">听音，回想词义</div>{{Audio}}' + hint
+             + '{{/Audio}}{{^Audio}}<div class="word">{{Word}}</div>{{/Audio}}</div>')
+    back = ('<div class="entry"><div class="word">{{Word}} {{Audio}}</div>' + usage + '</div>'
+            '<div class="entry"><hr id="answer"><div class="definitions">{{Meaning}}</div></div>')
+    return {'Front': front, 'Back': back}
 
 
 def load_ranks(path):
@@ -242,6 +255,26 @@ def setup_model(call= None):
         if name not in existing:
             call('modelTemplateAdd', modelName=MODEL, template={'Name': name, **sides})
     call('updateModelTemplates', model={'name': MODEL, 'templates': TEMPLATES})
+
+
+def style_wordlist(call):
+    """Give the word-list note type the lookup cards' style; the two-button add-on keys on it."""
+    ids = call('findNotes', query=f'deck:"{WORDLIST_DECK}"')
+    if not ids:
+        return
+    model = call('notesInfo', notes=ids[:1])[0]['modelName']
+    if model == MODEL or STYLE_VERSION in (call('modelStyling', modelName=model) or {}).get('css', ''):
+        return
+    fields = call('modelFieldNames', modelName=model)
+    templates = call('modelTemplates', modelName=model) or {}
+    if not WORDLIST_FIELDS <= set(fields) or len(templates) != 1:
+        report('Word list style', f'Word-list note type {model!r} left unstyled: it needs fields '
+               f'{", ".join(sorted(WORDLIST_FIELDS))} and exactly one card template')
+        return
+    call('updateModelTemplates', model={'name': model, 'templates': {next(iter(templates)): wordlist_templates(fields)}})
+    call('updateModelStyling', model={'name': model, 'css': CSS})
+    report('Word list style', None)
+    logging.info('Updated word-list card style to %s', STYLE_VERSION)
 
 
 def enrich(db, now, call=None, fetch=dictionary_fields):
@@ -600,6 +633,8 @@ def sync(db, now, call=api, config=llm_config):
           or STYLE_VERSION not in (call('modelStyling', modelName=MODEL) or {}).get('css', '')):
         setup_model(call)
         logging.info('Updated card style to %s', STYLE_VERSION)
+    if WORDLIST_DECK:
+        style_wordlist(call)
     count = 0
     for word, meaning in pending:
         note_id = find_note(call, word)

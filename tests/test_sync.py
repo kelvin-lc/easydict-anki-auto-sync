@@ -351,6 +351,40 @@ class TierTests(unittest.TestCase):
         self.assertEqual(calls.count('modelTemplateAdd'), 1)
         self.assertIn('{{#Listen}}', sync.LISTEN_FRONT)
 
+    def test_wordlist_note_type_gets_listening_layout_and_style_once(self):
+        state = {'css': '.card {}'}
+        calls = []
+        def anki(action, **params):
+            calls.append((action, params))
+            if action == 'findNotes': return [7, 8]
+            if action == 'notesInfo': return [{'modelName': 'Oxford'}]
+            if action == 'modelStyling': return {'css': state['css']}
+            if action == 'modelFieldNames': return ['Key', 'Word', 'Hint', 'Meaning', 'Audio']
+            if action == 'modelTemplates': return {'英 → 中': {}}
+            if action == 'updateModelStyling': state['css'] = params['model']['css']
+        with patch.object(sync, 'WORDLIST_DECK', 'Parent::Oxford'):
+            sync.style_wordlist(anki)
+            sync.style_wordlist(anki)
+        [update] = [p['model'] for a, p in calls if a == 'updateModelTemplates']
+        sides = update['templates']['英 → 中']
+        self.assertEqual(update['name'], 'Oxford')
+        self.assertNotIn('{{Word}}', sides['Front'].split('{{^Audio}}')[0])
+        self.assertIn('{{Hint}}', sides['Front'])
+        self.assertNotIn('Usage', sides['Back'])
+        self.assertIn(sync.STYLE_VERSION, state['css'])
+
+    def test_wordlist_without_audio_field_is_left_alone(self):
+        def anki(action, **params):
+            if action == 'findNotes': return [7]
+            if action == 'notesInfo': return [{'modelName': 'Basic'}]
+            if action == 'modelStyling': return {'css': ''}
+            if action == 'modelFieldNames': return ['Word', 'Meaning']
+            if action == 'modelTemplates': return {'Card 1': {}}
+            raise AssertionError(action)
+        sync._reported.clear()
+        with patch.object(sync, 'WORDLIST_DECK', 'Parent::List'), self.assertLogs(level='WARNING'):
+            sync.style_wordlist(anki)
+
     def test_missing_frequency_list_disables_tiering_with_a_warning(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(sync.load_ranks(pathlib.Path(directory) / 'missing.txt'), {})

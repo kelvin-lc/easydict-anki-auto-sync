@@ -15,14 +15,16 @@ class TwoButtonTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {'aqt': types.SimpleNamespace(gui_hooks=hooks)}):
             spec.loader.exec_module(module)
-        def card(model):
+        def card(model, css=''):
             return types.SimpleNamespace(note=lambda: types.SimpleNamespace(
-                note_type=lambda: {'name': model}))
-        target, other = card(module.MODEL), card('Basic')
+                note_type=lambda: {'name': model, 'css': css}))
+        target, other = card(module.MODEL), card('Basic', '.card { color: red; }')
+        styled = card('Oxford 3000', '/* easydict-card-v4 */ .card {}')
         buttons = ((1, 'Again'), (2, 'Hard'), (3, 'Good'), (4, 'Easy'))
         self.assertEqual(module.answer_buttons(buttons, None, target),
                          ((1, 'Again'), (3, 'Good')))
         self.assertEqual(module.answer_buttons(buttons, None, other), buttons)
+        self.assertEqual(module.answer_buttons(buttons, None, styled), ((1, 'Again'), (3, 'Good')))
         for ease in range(1, 5):
             self.assertEqual(module.allow_answer((True, ease), None, target),
                              (ease in (1, 3), ease))

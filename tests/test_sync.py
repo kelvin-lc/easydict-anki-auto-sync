@@ -739,6 +739,27 @@ class WordListTests(unittest.TestCase):
             updates = self.run_enrich(lambda word: {})
         self.assertEqual(list(updates), [1])
 
+    def test_background_writes_pause_while_user_is_reviewing(self):
+        calls = []
+        def reviewing_anki(action, **params):
+            calls.append(action)
+            if action == 'getActiveProfile':
+                return sync.PROFILE
+            if action == 'guiCurrentCard':
+                return {'cardId': 42}
+            raise AssertionError(f'Unexpected write while reviewing: {action}')
+        with tempfile.TemporaryDirectory() as directory:
+            db = sync.connect(pathlib.Path(directory) / 'queue.sqlite3')
+            db.execute('INSERT INTO words(word,meaning,seen,note_id) VALUES (?,?,?,?)', ('gas', '气体', 1, None))
+            db.commit()
+            self.assertEqual(sync.sync(db, 100, reviewing_anki, config=lambda: None), 0)
+            sync.tend(db, 100, reviewing_anki, config=lambda: {'url': 'u', 'key': 'k', 'model': 'm'},
+                      tts=lambda: {'key': 'k', 'region': 'r', 'voices': ['v']})
+            db.close()
+        self.assertIn('guiCurrentCard', calls)
+        self.assertNotIn('updateNoteFields', calls)
+        self.assertNotIn('addTags', calls)
+
     def test_leech_hints_cover_word_list_notes(self):
         queries = []
         def anki(action, **params):

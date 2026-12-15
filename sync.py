@@ -58,7 +58,7 @@ WORDLIST_SECONDS = 120  # Per scan, so new lookups are not held up by background
 RELOOKUP_SECONDS = 3600
 APPLE_EPOCH = 978307200  # Easydict timestamps count seconds from 2001-01-01.
 # Bump when CSS or templates change; existing note types are refreshed once.
-STYLE_VERSION = 'easydict-card-v11'
+STYLE_VERSION = 'easydict-card-v12'
 CSS = '''/* ''' + STYLE_VERSION + ''' */
 * { box-sizing: border-box; }
 .card {
@@ -279,7 +279,7 @@ DETAILS = '''<div class="entry"><hr id="answer">
 {{^Roots}}{{#Mnemonic}}<div class="memory"><div><span class="label">助记</span>{{Mnemonic}}</div></div>{{/Mnemonic}}{{/Roots}}
 <div class="ref-grid">{{#Family}}<details class="extra ref-open" open><summary>同根词</summary><div class="family">{{Family}}</div></details>{{/Family}}{{#Related}}<details class="extra ref-open" open><summary>近义词</summary><div class="related">{{Related}}</div></details>{{/Related}}</div>
 <div class="ref-collapsed">{{#CoreGloss}}{{#Definition}}<details class="extra"><summary>词典详释</summary><div class="definitions">{{Definition}}</div>{{#Examples}}<div class="dict-examples">{{Examples}}</div>{{/Examples}}</details>{{/Definition}}{{/CoreGloss}}{{#Forms}}<details class="extra"><summary>词形变化</summary><div class="forms">{{Forms}}</div></details>{{/Forms}}</div>
-{{#Source}}<div class="source">{{Source}}</div>{{/Source}}</div><script>(function(){var cur;document.querySelectorAll('.ex-play').forEach(function(b){b.onclick=function(e){e.stopPropagation();var a=b.nextElementSibling;if(!a)return;if(cur&&cur!==a){cur.pause();}cur=a;a.currentTime=0;b.classList.add('playing');a.onended=a.onerror=a.onpause=function(){b.classList.remove('playing');};a.play().catch(function(){b.classList.remove('playing');});};});})();</script>'''
+{{#Source}}<div class="source">{{Source}}</div>{{/Source}}</div><script>(function(){var cur;document.querySelectorAll('.ex-play').forEach(function(b){b.onmousedown=function(e){e.stopPropagation();};b.onclick=function(e){e.stopPropagation();b.blur();var a=b.nextElementSibling;if(!a)return;if(cur&&cur!==a){cur.pause();}cur=a;a.currentTime=0;b.classList.add('playing');a.onended=a.onerror=a.onpause=function(){b.classList.remove('playing');};a.play().catch(function(){b.classList.remove('playing');});};});})();</script>'''
 # Render FRONT explicitly instead of {{FrontSide}} so Show Answer replays the word audio once (and never plays example audio).
 BACK = FRONT + DETAILS
 # Generated only for notes whose Listen field holds audio (core-frequency words).
@@ -820,6 +820,16 @@ def call_memory(generate, word, gloss, config, hint=''):
     return generate(word, gloss, config)
 
 
+def is_reviewing(call):
+    """True while the user has a card open in Anki's reviewer; avoid writes that redraw it and interrupt audio."""
+    try:
+        return bool(call('guiCurrentCard'))
+    except AnkiUnavailable:
+        raise
+    except Exception:
+        return False
+
+
 def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_fields,
                     budget=WORDLIST_SECONDS, speak_sentence=None):
     """Give active and upcoming word-list notes the v7 dictionary entry, gloss, collocations and example audio.
@@ -835,6 +845,8 @@ def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_
                 return
             if _wordlist_retry.get(note_id, 0) > now:
                 continue
+            if is_reviewing(call):
+                return
             note = (call('notesInfo', notes=[note_id]) or [None])[0]
             if not note or not note.get('fields'):
                 continue
@@ -881,6 +893,8 @@ def upgrade_lookup_notes(call, config, now, generate=memory_fields, budget=60, s
             return
         if _upgrade_retry.get(note_id, 0) > now:
             continue
+        if is_reviewing(call):
+            return
         note = (call('notesInfo', notes=[note_id]) or [None])[0]
         if not note or not note.get('fields'):
             continue
@@ -1125,6 +1139,8 @@ def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_senten
                 return
             if _azure_retry.get(note_id, 0) > now:
                 continue
+            if is_reviewing(call):
+                return
             note = (call('notesInfo', notes=[note_id]) or [None])[0]
             if not note or not note.get('fields'):
                 continue
@@ -1427,6 +1443,8 @@ def sync(db, now, call=api, config=llm_config):
         return 0
     if call('getActiveProfile') != PROFILE:
         raise RuntimeError(f'Waiting for Anki profile {PROFILE}')
+    if is_reviewing(call):
+        return 0
     call('createDeck', deck=DECK)
     if MODEL not in call('modelNames'):
         call('createModel', modelName=MODEL, inOrderFields=['Word', 'Meaning'],
@@ -1508,6 +1526,8 @@ def tend(db, now, call=api, config=llm_config, tts=tts_config):
     azure = tts()
     try:
         if call('getActiveProfile') != PROFILE:
+            return
+        if is_reviewing(call):
             return
         ensure_model_style(call)
         if WORDLIST_DECK:

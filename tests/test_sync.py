@@ -156,7 +156,14 @@ class MemoryTests(unittest.TestCase):
                 if action == 'findNotes':
                     return []
             sync.memorize(db, 100, {}, anki, lambda *a: dict(lemma='reserve', Roots='r', Mnemonic='m'))
-            self.assertIn(('updateNoteFields', {'note': {'id': 5, 'fields': {'Word': 'reserve', 'Audio': '', 'Listen': ''}}}), calls)
+            updated = [p['note'] for a, p in calls if a == 'updateNoteFields']
+            self.assertEqual(len(updated), 1)
+            self.assertEqual(updated[0]['id'], 5)
+            self.assertEqual(updated[0]['fields']['Word'], 'reserve')
+            self.assertEqual(updated[0]['fields']['Audio'], '')
+            self.assertEqual(updated[0]['fields']['CoreGloss'], '')
+            self.assertEqual(updated[0]['fields']['BetterExample'], '')
+            self.assertIn(('removeTags', {'notes': [5], 'tags': f'{sync.V7_TAG} {sync.LEGACY_V7_TAG} {sync.AZURE_TAG} {sync.LEGACY_AZURE_TAG}'}), calls)
             self.assertEqual(db.execute('SELECT word,note_id,enriched,audio_done,llm_done,tiered FROM words').fetchall(),
                              [('reserve', 5, 0, 0, 0, 0)])
             sync.collect(db, [{'queryText': 'reserving', 'queryFromLanguage': 'English', 'translatedResult': '保留'}], 200)
@@ -612,6 +619,25 @@ class CardTemplateTests(unittest.TestCase):
         # Empty synonyms list explicitly clears noisy dictionary synonyms.
         cleared = sync.parse_memory('{"senses": [{"pos": "n.", "zh": "泰国"}], "synonyms": []}', 'thailand')
         self.assertEqual(cleared['Related'], '')
+        # Leading ≈/≠ duplicated in zh is stripped cleanly.
+        dedup = sync.parse_memory('{"senses": [{"pos": "n.", "zh": "气体"}], "synonyms": [{"word": "fuel", "zh": "≈ 燃料", "kind": "≈"}]}', 'gas')
+        self.assertIn('<span class="translation">燃料</span>', dedup['Related'])
+        self.assertNotIn('≈ 燃料', dedup['Related'])
+
+    def test_delayed_youdao_enrich_does_not_overwrite_llm_synonyms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = sync.connect(pathlib.Path(directory) / 'queue.sqlite3')
+            db.execute('INSERT INTO words(word,meaning,seen,note_id) VALUES (?,?,?,?)', ('gas', '气体', 1, 77))
+            db.commit()
+            written = []
+            def anki(action, **params):
+                if action == 'notesInfo':
+                    return [{'noteId': 77, 'tags': [sync.V7_TAG], 'fields': {'CoreGloss': {'value': '气体'}}}]
+                if action == 'updateNoteFields':
+                    written.append(params['note']['fields'])
+            sync.enrich(db, 100, anki, fetch=lambda w: {'Definition': 'def', 'Related': 'youdao-junk'})
+            db.close()
+            self.assertEqual(written, [{'Definition': 'def'}])
 
     def test_phrase_candidates_are_vetted_before_entering_words(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -683,7 +709,8 @@ class WordListTests(unittest.TestCase):
             3: {'Word': 'a, an', 'Meaning': 'art. 一', 'Hint': ''},
             4: {'Word': 'o’clock', 'Meaning': 'adv. 点钟', 'Hint': ''},
         }
-        self.phases = {'-is:new -is:suspended': [1], '-is:suspended': [1, 2, 3]}
+        self.study = [1]
+        self.upcoming = [2, 3]
 
     def anki(self, action, **params):
         self.calls.append((action, params))
@@ -691,17 +718,21 @@ class WordListTests(unittest.TestCase):
             self.tagged += params['notes']
         if action == 'findNotes':
             query = params['query']
-            self.assertIn(f'-tag:{sync.V7_TAG} -tag:in-easydict', query)
-            phase = query.split('-tag:in-easydict')[1].strip()
-            return [n for n in self.phases.get(phase, []) if n not in self.tagged]
+            if '-is:new -is:suspended' in query:
+                return [n for n in self.study if n not in self.tagged]
+            if f'is:new -is:suspended -tag:in-easydict tag:{sync.V7_TAG}' in query:
+                return [n for n in self.upcoming if n in self.tagged]
+            if f'is:new -is:suspended -tag:in-easydict -tag:{sync.V7_TAG}' in query:
+                return [n for n in self.upcoming if n not in self.tagged]
+            return []
         if action == 'notesInfo':
             return [{'noteId': n, 'tags': [], 'fields': {k: {'value': v} for k, v in self.notes[n].items()}}
                     for n in params['notes']]
 
-    def run_enrich(self, fetch, generate=None, now=100):
+    def run_enrich(self, fetch, generate=None, now=100, lookahead=100):
         generate = generate or (lambda word, gloss, config, hint='': {'lemma': word, 'Roots': 'r:' + word, 'Mnemonic': gloss})
         with patch.object(sync, 'WORDLIST_DECK', 'Parent::Oxford'):
-            sync.enrich_wordlist(self.anki, {}, now, fetch, generate)
+            sync.enrich_wordlist(self.anki, {}, now, fetch, generate, lookahead=lookahead)
         return {p['note']['id']: p['note']['fields'] for a, p in self.calls if a == 'updateNoteFields'}
 
     def test_notes_get_dictionary_entry_and_hints_in_study_order(self):
@@ -738,6 +769,14 @@ class WordListTests(unittest.TestCase):
         with patch.object(sync.time, 'monotonic', side_effect=[0, 0, 500, 500, 500]):
             updates = self.run_enrich(lambda word: {})
         self.assertEqual(list(updates), [1])
+
+    def test_lookahead_caps_upcoming_new_cards(self):
+        updates = self.run_enrich(lambda word: {}, lookahead=1)
+        # In-study note 1 + at most 1 upcoming new note (note 2); note 3 waits until buffer drops.
+        self.assertEqual(sorted(updates), [1, 2])
+        self.calls.clear()
+        updates2 = self.run_enrich(lambda word: {}, lookahead=1)
+        self.assertEqual(updates2, {})
 
     def test_background_writes_pause_while_user_is_reviewing(self):
         calls = []

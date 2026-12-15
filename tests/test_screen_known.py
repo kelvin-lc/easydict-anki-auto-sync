@@ -43,7 +43,8 @@ class ApplyTests(unittest.TestCase):
             ('addTags', {'notes': [1, 2], 'tags': 'known'}),
             ('findCards', {'query': 'nid:1,2'}),
             ('suspend', {'cards': [10, 20]}),
-            ('removeTags', {'notes': [3], 'tags': 'known'}),
+            ('removeTags', {'notes': [3], 'tags': 'known aural'}),
+            ('updateNoteFields', {'note': {'id': 3, 'fields': {'AudioOnly': ''}}}),
             ('findCards', {'query': 'nid:3'}),
             ('unsuspend', {'cards': [30]})])
 

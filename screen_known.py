@@ -66,7 +66,9 @@ def apply_changes(call, known, unknown, allowed):
         call('addTags', notes=known, tags=KNOWN_TAG)
         call('suspend', cards=cards(known))
     if unknown:
-        call('removeTags', notes=unknown, tags=KNOWN_TAG)
+        call('removeTags', notes=unknown, tags=f'{KNOWN_TAG} {AURAL_TAG}')
+        for note_id in unknown:
+            call('updateNoteFields', note={'id': note_id, 'fields': {'AudioOnly': ''}})
         call('unsuspend', cards=cards(unknown))
     return len(known), len(unknown)
 

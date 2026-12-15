@@ -47,7 +47,10 @@ MATURE_DAYS = 21
 LEECH_HINT_TAG = 'leech-hint'
 RICH_TAG = 'easydict-rich'  # Word-list notes that already carry the dictionary entry and hints.
 V7_TAG = 'card-v8'  # Notes carrying POS-grouped CoreGloss, clean Related synonyms, Collocations, and BetterExample.
+LEGACY_V7_TAG = 'card-v7'
 AZURE_TAG = 'audio-az2'  # Notes upgraded to padded Azure Neural TTS (Multilingual words + DragonHD sentences).
+LEGACY_AZURE_TAG = 'audio-az'
+WORDLIST_LOOKAHEAD = 100  # Keep at most this many upcoming new word-list cards pre-enriched ahead of study.
 DEFAULT_AZURE_VOICES = [
     'en-US-Andrew:DragonHDLatestNeural',
     'en-US-Ava:DragonHDLatestNeural',
@@ -509,7 +512,12 @@ def enrich(db, now, call=None, fetch=dictionary_fields):
                 raise
             db.execute('UPDATE words SET rich_json=? WHERE word=?', (json.dumps(fields, ensure_ascii=False), word))
             db.commit()
-            call('updateNoteFields', note={'id': note_id, 'fields': fields})
+            # Never overwrite clean LLM synonyms if memorize() already succeeded before a delayed Youdao retry.
+            update_fields = dict(fields)
+            existing_tags = set(notes[0].get('tags') or [])
+            if V7_TAG in existing_tags or notes[0]['fields'].get('CoreGloss', {}).get('value', '').strip():
+                update_fields.pop('Related', None)
+            call('updateNoteFields', note={'id': note_id, 'fields': update_fields})
             db.execute('UPDATE words SET enriched=1 WHERE word=?', (word,))
             logging.info('Enriched note %s', note_id)
         except AnkiUnavailable:
@@ -630,7 +638,8 @@ def parse_memory(content, word):
         syns = []
         for item in data['synonyms'][:3]:
             if isinstance(item, dict):
-                sw, sz = clip(item.get('word'), 30), clip(item.get('zh'), 18)
+                sw = clip(item.get('word'), 30)
+                sz = clip(re.sub(r'^[≈≠~\s]+', '', str(item.get('zh') or '')), 18)
                 kind = '≠' if str(item.get('kind') or '').strip() == '≠' else '≈'
                 if sw:
                     sz_html = f' <span class="translation">{esc(sz)}</span>' if sz else ''
@@ -830,17 +839,31 @@ def is_reviewing(call):
         return False
 
 
-def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_fields,
-                    budget=WORDLIST_SECONDS, speak_sentence=None):
-    """Give active and upcoming word-list notes the v7 dictionary entry, gloss, collocations and example audio.
+def wordlist_new_batch(call, tag, lookahead):
+    """Return upcoming un-suspended new word-list notes needed to keep `lookahead` cards pre-warmed."""
+    base = f'deck:"{WORDLIST_DECK}" is:new -is:suspended -tag:in-easydict'
+    if lookahead is not None:
+        ready = len(call('findNotes', query=f'{base} tag:{tag}') or [])
+        need = max(0, lookahead - ready)
+        if not need:
+            return []
+        return (call('findNotes', query=f'{base} -tag:{tag}') or [])[:need]
+    return call('findNotes', query=f'{base} -tag:{tag}') or []
 
-    Cards already in study go first, then upcoming new cards. Suspended cards (e.g. `known`) are
-    skipped until they return to study (e.g. from the listening re-screen as `aural`).
+
+def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_fields,
+                    budget=WORDLIST_SECONDS, speak_sentence=None, lookahead=WORDLIST_LOOKAHEAD):
+    """Give active and up to `lookahead` upcoming word-list notes the v8 dictionary entry and hints.
+
+    Cards already in study go first, then up to `lookahead` upcoming new cards so unscreened words
+    far in the future do not burn LLM/TTS quota. Suspended cards (`known`) are skipped until active.
     """
     started = time.monotonic()
-    base = f'deck:"{WORDLIST_DECK}" -tag:{V7_TAG} -tag:in-easydict'
-    for query in (f'{base} -is:new -is:suspended', f'{base} -is:suspended'):
-        for note_id in call('findNotes', query=query) or []:
+    study_query = f'deck:"{WORDLIST_DECK}" -tag:{V7_TAG} -tag:in-easydict -is:new -is:suspended'
+    batches = (call('findNotes', query=study_query) or [],
+               wordlist_new_batch(call, V7_TAG, lookahead))
+    for note_ids in batches:
+        for note_id in note_ids:
             if time.monotonic() - started > budget:
                 return
             if _wordlist_retry.get(note_id, 0) > now:
@@ -881,11 +904,13 @@ def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_
                 continue
             call('updateNoteFields', note={'id': note_id, 'fields': merged})
             call('addTags', notes=[note_id], tags=f'{RICH_TAG} {V7_TAG}')
+            if LEGACY_V7_TAG in tags:
+                call('removeTags', notes=[note_id], tags=LEGACY_V7_TAG)
             logging.info('Enriched word-list note %s', note_id)
 
 
 def upgrade_lookup_notes(call, config, now, generate=memory_fields, budget=60, speak_sentence=None):
-    """Backfill active lookup notes with v7 fields (CoreGloss, Collocations, BetterExample, ExampleAudio)."""
+    """Backfill active lookup notes with v8 fields (POS CoreGloss, clean Related, Collocations, BetterExample)."""
     started = time.monotonic()
     query = f'note:"{MODEL}" -is:suspended -tag:{V7_TAG}'
     for note_id in call('findNotes', query=query) or []:
@@ -916,10 +941,12 @@ def upgrade_lookup_notes(call, config, now, generate=memory_fields, budget=60, s
             raise
         except Exception as exc:
             _upgrade_retry[note_id] = now + 3600
-            logging.warning('v7 upgrade deferred for note %s: %s', note_id, exc)
+            logging.warning('v8 upgrade deferred for note %s: %s', note_id, exc)
             continue
         call('updateNoteFields', note={'id': note_id, 'fields': fields})
         call('addTags', notes=[note_id], tags=V7_TAG)
+        if LEGACY_V7_TAG in set(note.get('tags') or []):
+            call('removeTags', notes=[note_id], tags=LEGACY_V7_TAG)
         logging.info('Upgraded lookup note %s to %s', note_id, V7_TAG)
 
 
@@ -964,7 +991,11 @@ def merge(db, call, word, note_id, lemma):
         # The lemma already has a card: drop the duplicate inflected card.
         call('deleteNotes', notes=[note_id])
     else:
-        call('updateNoteFields', note={'id': note_id, 'fields': {'Word': lemma, 'Audio': '', 'Listen': ''}})
+        call('updateNoteFields', note={'id': note_id, 'fields': {
+            'Word': lemma, 'Audio': '', 'Listen': '', 'CoreGloss': '', 'Collocations': '',
+            'BetterExample': '', 'ExampleAudio': '', 'Related': '', 'Roots': '', 'Mnemonic': '',
+        }})
+        call('removeTags', notes=[note_id], tags=f'{V7_TAG} {LEGACY_V7_TAG} {AZURE_TAG} {LEGACY_AZURE_TAG}')
         target = note_id
     if known:
         db.execute('DELETE FROM words WHERE word=?', (word,))
@@ -1120,21 +1151,22 @@ def make_sentence_audio(sentence, config=None):
     return speak(clean, directory, prefix='easydict_ex_')
 
 
-def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_sentence=None):
-    """Gradually upgrade active lookup & word-list cards to padded multi-voice Azure Neural TTS."""
+def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_sentence=None,
+                        lookahead=WORDLIST_LOOKAHEAD):
+    """Gradually upgrade active lookup & up to `lookahead` upcoming word-list cards to padded Azure Neural TTS."""
     started = time.monotonic()
     directory = ROOT / 'audio'
     directory.mkdir(parents=True, exist_ok=True)
     synth_word = synth_word or (lambda text: azure_audio(text, directory, tts, prefix='easydict_az2_', is_sentence=False))
     synth_sentence = synth_sentence or (lambda text: azure_audio(text, directory, tts, prefix='easydict_azex2_', is_sentence=True))
-    queries = []
+    batches = []
     if WORDLIST_DECK:
-        queries.append(f'deck:"{WORDLIST_DECK}" -is:new -is:suspended -tag:in-easydict -tag:{AZURE_TAG}')
-    queries.append(f'note:"{MODEL}" -is:suspended -tag:{AZURE_TAG}')
+        batches.append(call('findNotes', query=f'deck:"{WORDLIST_DECK}" -is:new -is:suspended -tag:in-easydict -tag:{AZURE_TAG}') or [])
+    batches.append(call('findNotes', query=f'note:"{MODEL}" -is:suspended -tag:{AZURE_TAG}') or [])
     if WORDLIST_DECK:
-        queries.append(f'deck:"{WORDLIST_DECK}" -is:suspended -tag:in-easydict -tag:{AZURE_TAG}')
-    for query in queries:
-        for note_id in call('findNotes', query=query) or []:
+        batches.append(wordlist_new_batch(call, AZURE_TAG, lookahead))
+    for note_ids in batches:
+        for note_id in note_ids:
             if time.monotonic() - started > budget:
                 return
             if _azure_retry.get(note_id, 0) > now:
@@ -1170,6 +1202,8 @@ def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_senten
                 if updates:
                     call('updateNoteFields', note={'id': note_id, 'fields': updates})
                 call('addTags', notes=[note_id], tags=AZURE_TAG)
+                if LEGACY_AZURE_TAG in set(note.get('tags') or []):
+                    call('removeTags', notes=[note_id], tags=LEGACY_AZURE_TAG)
                 logging.info('Upgraded audio to Azure Neural v2 for note %s', note_id)
             except AnkiUnavailable:
                 raise

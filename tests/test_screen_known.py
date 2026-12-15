@@ -67,12 +67,14 @@ class ListenTests(unittest.TestCase):
         screen_known.mark_heard(anki, 5, heard=False)
         self.assertEqual(calls, [('removeTags', {'notes': [5], 'tags': 'known'}),
                                  ('addTags', {'notes': [5], 'tags': 'aural'}),
+                                 ('updateNoteFields', {'note': {'id': 5, 'fields': {'AudioOnly': '1'}}}),
                                  ('findCards', {'query': 'nid:5'}),
                                  ('unsuspend', {'cards': [50]})])
         calls.clear()
         screen_known.mark_heard(anki, 5, heard=False, undo=True)
         self.assertEqual(calls, [('removeTags', {'notes': [5], 'tags': 'aural'}),
                                  ('addTags', {'notes': [5], 'tags': 'known'}),
+                                 ('updateNoteFields', {'note': {'id': 5, 'fields': {'AudioOnly': ''}}}),
                                  ('findCards', {'query': 'nid:5'}),
                                  ('suspend', {'cards': [50]})])
 

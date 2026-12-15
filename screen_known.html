@@ -195,6 +195,7 @@ kbd { font: inherit; background: #fff; color: var(--ink); border: 1px solid var(
   <div class="level-head">
     <p id="count"></p>
     <div class="head-actions">
+      <button id="sort" class="bulk" type="button"></button>
       <button id="bulk" class="bulk" type="button"></button>
       <button id="mode" class="bulk" type="button"></button>
     </div>
@@ -237,10 +238,18 @@ const pending = new Map(Object.entries(JSON.parse(localStorage.getItem(STORE) ||
 // Per level: 'cross' = click what you know; 'keep' = everything counts as known except what you circle.
 const MODES = 'screen-known-modes:' + CONFIG.deck;
 const modes = Object.assign({ A1: 'keep' }, JSON.parse(localStorage.getItem(MODES) || '{}'));
+const SORT_KEY = 'screen-known-sort:' + CONFIG.deck;
+let sortBy = localStorage.getItem(SORT_KEY) === 'freq' ? 'freq' : 'alpha';
 const modeOf = (name) => modes[name] === 'keep' ? 'keep' : 'cross';
 const fallback = (item) => modeOf(item.level) === 'keep' ? true : item.known;
 const crossed = (item) => pending.has(item.id) ? pending.get(item.id) : fallback(item);
-const inLevel = () => items.filter((item) => item.level === level);
+const inLevel = () => {
+  const list = items.filter((item) => item.level === level);
+  if (sortBy === 'freq') {
+    return list.slice().sort((a, b) => (a.rank - b.rank) || a.word.localeCompare(b.word));
+  }
+  return list;
+};
 const persist = () => localStorage.setItem(STORE, JSON.stringify(Object.fromEntries(pending)));
 
 function setCrossed(item, value) {
@@ -358,6 +367,7 @@ function renderHead() {
   $('count').textContent = keep
     ? `${level} 共 ${all.length} 个词。圈出不认识的（已圈 ${all.length - done} 个），其余 ${done} 个保存时全部划掉`
     : `${level} 共 ${all.length} 个词，已划掉 ${done} 个`;
+  $('sort').textContent = sortBy === 'freq' ? '当前：按词频（切回字母）' : '当前：按字母（切换高频优先）';
   $('bulk').hidden = keep;
   $('bulk').textContent = done === all.length ? '这一级全部恢复' : '把这一级剩下的全部划掉';
   $('mode').textContent = keep ? '改成：点选的词划掉' : '改成：只保留点选的词';
@@ -480,6 +490,13 @@ $('grid').addEventListener('keydown', (event) => {
   }
 });
 $('play').onclick = play;
+
+$('sort').onclick = () => {
+  sortBy = sortBy === 'freq' ? 'alpha' : 'freq';
+  localStorage.setItem(SORT_KEY, sortBy);
+  renderGrid();
+  renderHead();
+};
 
 $('bulk').onclick = () => {
   const all = inLevel();

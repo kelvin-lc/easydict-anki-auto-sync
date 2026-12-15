@@ -271,7 +271,7 @@ class TierTests(unittest.TestCase):
 
     def test_rare_new_card_is_suspended_and_tagged(self):
         self.assertEqual(self.classify('backprop'), [
-            ('removeTags', {'notes': [7], 'tags': 'freq-core freq-common freq-rare relookup wordlist'}),
+            ('removeTags', {'notes': [7], 'tags': sync.TIER_TAGS}),
             ('addTags', {'notes': [7], 'tags': 'freq-rare'}),
             ('suspend', {'cards': [1]})])
 
@@ -295,11 +295,16 @@ class TierTests(unittest.TestCase):
         calls = self.classify('backprop', listed=[55])
         self.assertEqual(calls, [
             ('findNotes', {'query': 'deck:"英语::Oxford 3000" "Word:backprop"'}),
-            ('removeTags', {'notes': [7], 'tags': 'freq-core freq-common freq-rare relookup wordlist'}),
+            ('removeTags', {'notes': [7], 'tags': sync.TIER_TAGS}),
             ('addTags', {'notes': [7], 'tags': 'freq-common wordlist'}),
             ('addTags', {'notes': [55], 'tags': 'in-easydict'}),
             ('findCards', {'query': 'nid:55'}),
             ('suspend', {'cards': [550]})])
+
+    def test_phrase_is_tagged_common_and_never_suspended(self):
+        calls = self.classify('figure out')
+        self.assertIn(('addTags', {'notes': [7], 'tags': 'freq-common phrase'}), calls)
+        self.assertNotIn('suspend', [c[0] for c in calls])
 
     def test_card_leaving_the_rare_tier_is_unsuspended(self):
         info = note(7)
@@ -370,6 +375,13 @@ class TierTests(unittest.TestCase):
         sides = update['templates']['英 → 中']
         self.assertEqual(update['name'], 'Oxford')
         self.assertNotIn('{{Word}}', sides['Front'].split('{{^Audio}}')[0])
+        self.assertIn('{{#AudioOnly}}', sides['Front'])
+        self.assertIn('{{^AudioOnly}}', sides['Front'])
+        self.assertIn('<span class="word">{{Word}}</span>', sides['Front'].split('{{^AudioOnly}}')[1])
+        self.assertIn('{{Audio}}', sides['Front'].split('{{^AudioOnly}}')[1])
+        self.assertIn('{{Audio}}', sides['Back'])
+        self.assertNotIn('{{FrontSide}}', sides['Back'])
+        self.assertNotIn('{{ExampleAudio}}', sides['Back'])
         self.assertIn('{{Hint}}', sides['Front'])
         self.assertNotIn('Usage', sides['Back'])
         self.assertIn(sync.STYLE_VERSION, state['css'])
@@ -378,7 +390,8 @@ class TierTests(unittest.TestCase):
         self.assertEqual(added, sync.WORDLIST_RICH_FIELDS)
         self.assertLess(max(i for i, c in enumerate(calls) if c[0] == 'modelFieldAdd'),
                         next(i for i, c in enumerate(calls) if c[0] == 'updateModelTemplates'))
-        for name in ('Roots', 'Mnemonic', 'Examples', 'Phonetic', 'Meaning'):
+        for name in ('Roots', 'Mnemonic', 'Examples', 'Phonetic', 'Meaning',
+                     'CoreGloss', 'Collocations', 'BetterExample'):
             self.assertIn('{{' + name + '}}', sides['Back'])
 
     def test_wordlist_without_audio_field_is_left_alone(self):
@@ -428,10 +441,77 @@ class AudioSourceTests(unittest.TestCase):
             with patch.object(sync.urllib.request, 'urlopen', side_effect=urllib.error.URLError('offline')):
                 with self.assertRaises(RuntimeError):
                     sync.youdao_audio('other', folder)
-            with patch.object(sync, 'ROOT', folder), patch.object(sync, 'youdao_audio', return_value=None), \
+            with patch.object(sync, 'ROOT', folder), patch.object(sync, 'tts_config', return_value=None), \
+                    patch.object(sync, 'youdao_audio', return_value=None), \
                     patch.object(sync, 'speak', return_value=folder / 'spoken.mp3') as spoken:
                 self.assertEqual(sync.make_audio('xyzzy'), folder / 'spoken.mp3')
                 spoken.assert_called_once()
+
+    def test_azure_tts_rotates_voices_and_embeds_click_to_play_example(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = pathlib.Path(directory)
+            voices = ['en-US-Andrew:DragonHDLatestNeural', 'en-US-Ava:DragonHDLatestNeural',
+                      'en-US-Brian:DragonHDLatestNeural', 'en-US-Emma:DragonHDLatestNeural']
+            picked = {sync.pick_azure_voice(w, voices) for w in ('skirt', 'rigorous', 'delegate', 'hobby', 'soup', 'dialogue', 'march', 'race')}
+            self.assertGreaterEqual(len(picked), 2)
+
+            class Reply(io.BytesIO):
+                def __enter__(self): return self
+                def __exit__(self, *exc): return False
+
+            cfg = {'key': 'fake-key', 'region': 'centralus', 'voices': voices}
+            with patch.object(sync.urllib.request, 'urlopen', return_value=Reply(b'x' * 2000)) as opened:
+                path = sync.azure_audio('skirt', folder, cfg)
+                self.assertTrue(path.name.startswith('easydict_az_'))
+                self.assertEqual(sync.azure_audio('skirt', folder, cfg), path)  # cached
+                self.assertEqual(opened.call_count, 1)
+
+            # DragonHD 404 falls back cleanly to MultilingualNeural
+            not_found = urllib.error.HTTPError('u', 404, 'no dragonhd', {}, None)
+            with patch.object(sync.urllib.request, 'urlopen', side_effect=[not_found, Reply(b'x' * 2000)]) as opened:
+                fb = sync.azure_audio('fallback', folder, {'key': 'k', 'region': 'eastus', 'voices': ['en-US-Ava:DragonHDLatestNeural']})
+                self.assertTrue(fb.exists())
+                self.assertEqual(opened.call_count, 2)
+
+            # Click-to-play example audio never renders [sound:...] directly in BetterExample
+            ex_html = '<div class="example"><div>The path <b>skirts</b> the edge.</div><div class="translation">小路沿边缘延伸。</div></div>'
+            self.assertEqual(sync.extract_example_sentence(ex_html), 'The path skirts the edge.')
+            embedded = sync.embed_example_audio(ex_html, 'easydict_azex_123.mp3')
+            self.assertIn('class="ex-play"', embedded)
+            self.assertIn('<audio preload="none" src="easydict_azex_123.mp3"></audio>', embedded)
+            self.assertNotIn('[sound:', embedded)
+            # Idempotent on re-embed
+            self.assertEqual(sync.embed_example_audio(embedded, 'easydict_azex_456.mp3').count('class="ex-play"'), 1)
+
+            # upgrade_azure_audio upgrades word audio + Listen + click-to-play example audio
+            calls = []
+            def anki(action, **params):
+                calls.append((action, params))
+                if action == 'findNotes':
+                    return [9] if sync.MODEL in params['query'] else []
+                if action == 'notesInfo':
+                    return [{'noteId': 9, 'fields': {
+                        'Word': {'value': 'skirt'},
+                        'Audio': {'value': '[sound:old.mp3]'},
+                        'Listen': {'value': '[sound:old.mp3]'},
+                        'BetterExample': {'value': ex_html},
+                    }}]
+                if action == 'storeMediaFile':
+                    return params['filename']
+            sync._azure_retry.clear()
+            with patch.object(sync, 'ROOT', folder), patch.object(sync, 'WORDLIST_DECK', ''):
+                sync.upgrade_azure_audio(
+                    anki, cfg, 100,
+                    synth_word=lambda w: folder / 'easydict_az_word.mp3',
+                    synth_sentence=lambda s: folder / 'easydict_azex_sent.mp3',
+                )
+            updates = [p['note']['fields'] for a, p in calls if a == 'updateNoteFields']
+            self.assertEqual(len(updates), 1)
+            self.assertEqual(updates[0]['Audio'], '[sound:easydict_az_word.mp3]')
+            self.assertEqual(updates[0]['Listen'], '[sound:easydict_az_word.mp3]')
+            self.assertEqual(updates[0]['ExampleAudio'], '[sound:easydict_azex_sent.mp3]')
+            self.assertIn('src="easydict_azex_sent.mp3"', updates[0]['BetterExample'])
+            self.assertIn(('addTags', {'notes': [9], 'tags': sync.AZURE_TAG}), calls)
 
     @patch.object(sync, 'RANKS', {})
     def test_synthesized_audio_is_replaced_but_other_audio_is_kept(self):
@@ -470,10 +550,88 @@ class AudioSourceTests(unittest.TestCase):
 
 
 class CardTemplateTests(unittest.TestCase):
-    def test_extra_sections_start_collapsed_and_contrast_shows(self):
-        self.assertNotIn(' open>', sync.DETAILS)
+    def test_extra_sections_and_answer_audio_layout(self):
+        # Family & Related default open; full dictionary definition & Forms start collapsed.
+        self.assertIn('open><summary>同根词</summary>', sync.DETAILS)
+        self.assertIn('open><summary>近义词</summary>', sync.DETAILS)
+        self.assertIn('<details class="extra"><summary>词典详释</summary>', sync.DETAILS)
+        self.assertIn('<details class="extra"><summary>词形变化</summary>', sync.DETAILS)
+        # Show Answer replays word audio once and never auto-reads example sentences.
+        self.assertNotIn('{{ExampleAudio}}', sync.DETAILS)
+        self.assertIn('{{Audio}}', sync.BACK)
+        self.assertNotIn('{{FrontSide}}', sync.BACK)
         self.assertIn('{{Contrast}}', sync.DETAILS)
         self.assertIn('Contrast', sync.RICH_FIELDS)
+        self.assertIn('CoreGloss', sync.RICH_FIELDS)
+        self.assertIn('Collocations', sync.RICH_FIELDS)
+        self.assertIn('BetterExample', sync.RICH_FIELDS)
+        # Contrast sits above CoreGloss so leech warnings stand out first.
+        self.assertLess(sync.DETAILS.index('{{Contrast}}'), sync.DETAILS.index('{{CoreGloss}}'))
+
+    def test_parse_memory_v7_builds_gloss_collocations_and_example(self):
+        payload = ('{"lemma": "rigorous", "core_zh": "严密的；严格的", "core_en": "very careful and strict",'
+                   ' "collocations": [{"en": "rigorous testing", "zh": "严格测试"}, {"en": "rigorous standards", "zh": "高标准"}],'
+                   ' "example": "Our rigorous review caught the bug.", "translation": "我们严密的评审抓到了这个缺陷。",'
+                   ' "roots": "rig(硬) + -orous", "mnemonic": "像钢筋一样严格"}')
+        fields = sync.parse_memory(payload, 'rigorous')
+        self.assertIn('严密的；严格的', fields['CoreGloss'])
+        self.assertIn('very careful and strict', fields['CoreGloss'])
+        self.assertIn('<b>rigorous testing</b>', fields['Collocations'])
+        self.assertIn('<b>rigorous</b> review', fields['BetterExample'])
+        self.assertEqual(fields['_example_text'], 'Our rigorous review caught the bug.')
+
+    def test_clean_roots_drops_unsplittable_and_foreign_etymology(self):
+        self.assertEqual(sync.clean_roots('不可拆分；源自古法语 cresme，指乳脂'), '')
+        self.assertEqual(sync.clean_roots('来自拉丁语 diurnalis(每日的) → 按日记录的本子'), '')
+        self.assertEqual(sync.clean_roots('拉丁语 proprius(自己的) + -etary(形容词后缀) → 专有的'), '')
+        self.assertEqual(sync.clean_roots('para-(在旁边) + allēlōn(彼此) → 平行'), '')
+        self.assertEqual(sync.clean_roots('neur-(神经，源自希腊语 neuron) + -al(形容词后缀) → 与神经有关的'),
+                         'neur-(神经) + -al(形容词后缀) → 与神经有关的')
+        self.assertEqual(sync.clean_roots('electr-(电) + -on(粒子后缀) → 电的微粒；源自希腊语 elektron(琥珀)'),
+                         'electr-(电) + -on(粒子后缀) → 电的微粒')
+        self.assertEqual(sync.clean_roots('re-(回) + serve(保存) → 留着备用'), 're-(回) + serve(保存) → 留着备用')
+
+    def test_parse_memory_senses_synonyms_and_drops_homophone_puns(self):
+        payload = ('{"lemma": "skirt", "senses": ['
+                   '{"pos": "n.", "zh": "裙子；下摆；边缘"},'
+                   '{"pos": "v.", "zh": "沿…边缘走；绕开，回避"}],'
+                   '"core_en": "a garment for the lower body; to go around the edge",'
+                   '"synonyms": [{"word": "bypass", "zh": "绕过", "kind": "≈"}, {"word": "confront", "zh": "直面", "kind": "≠"}],'
+                   '"mnemonic": "音似「死箍它」：箍在腰上"}')
+        fields = sync.parse_memory(payload, 'skirt')
+        self.assertIn('<span class="pos">n.</span><span class="gloss-zh">裙子；下摆；边缘</span>', fields['CoreGloss'])
+        self.assertIn('<span class="pos">v.</span><span class="gloss-zh">沿…边缘走；绕开，回避</span>', fields['CoreGloss'])
+        self.assertIn('<b>bypass</b>', fields['Related'])
+        self.assertIn('<span class="syn-mark">≠</span><b>confront</b>', fields['Related'])
+        self.assertEqual(fields['Mnemonic'], '')
+        # Empty synonyms list explicitly clears noisy dictionary synonyms.
+        cleared = sync.parse_memory('{"senses": [{"pos": "n.", "zh": "泰国"}], "synonyms": []}', 'thailand')
+        self.assertEqual(cleared['Related'], '')
+
+    def test_phrase_candidates_are_vetted_before_entering_words(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = sync.connect(pathlib.Path(directory) / 'queue.sqlite3')
+            sync.collect(db, [
+                {'queryText': 'Figure out', 'queryFromLanguage': 'English', 'translatedResult': '弄明白'},
+                {'queryText': 'participant User as', 'queryFromLanguage': 'English', 'translatedResult': '参加'},
+            ], 100)
+            self.assertEqual(db.execute('SELECT word FROM words').fetchall(), [])
+            self.assertEqual(sorted(r[0] for r in db.execute('SELECT phrase FROM phrase_candidates').fetchall()),
+                             ['figure out', 'participant user as'])
+            vet = lambda p, g, c: (p == 'figure out', p)
+            sync.vet_phrases(db, 100, {}, vet=vet)
+            self.assertEqual(db.execute('SELECT word,meaning FROM words').fetchall(), [('figure out', '弄明白')])
+            statuses = dict(db.execute('SELECT phrase,status FROM phrase_candidates').fetchall())
+            self.assertEqual(statuses, {'figure out': 'accepted', 'participant user as': 'rejected'})
+            db.close()
+
+    def test_render_dictionary_prefers_single_us_phonetic(self):
+        data = {'ec': {'word': {'ukphone': 'kɑː', 'usphone': 'kɑːr', 'trs': [{'pos': 'n.', 'tran': '汽车'}]}}}
+        phonetic = sync.render_dictionary(data, 'car')['Phonetic']
+        self.assertIn('美 /kɑːr/', phonetic)
+        self.assertNotIn('英', phonetic)
+        uk_only = {'ec': {'word': {'ukphone': 'kɑː', 'trs': [{'pos': 'n.', 'tran': '汽车'}]}}}
+        self.assertIn('英 /kɑː/', sync.render_dictionary(uk_only, 'car')['Phonetic'])
 
 
 class LeechTests(unittest.TestCase):
@@ -520,7 +678,7 @@ class WordListTests(unittest.TestCase):
             3: {'Word': 'a, an', 'Meaning': 'art. 一', 'Hint': ''},
             4: {'Word': 'o’clock', 'Meaning': 'adv. 点钟', 'Hint': ''},
         }
-        self.phases = {'-is:new -is:suspended': [1], '-is:suspended': [1, 2, 3], '': [1, 2, 3, 4]}
+        self.phases = {'-is:new -is:suspended': [1], '-is:suspended': [1, 2, 3]}
 
     def anki(self, action, **params):
         self.calls.append((action, params))
@@ -528,15 +686,15 @@ class WordListTests(unittest.TestCase):
             self.tagged += params['notes']
         if action == 'findNotes':
             query = params['query']
-            self.assertIn('-tag:easydict-rich -tag:in-easydict', query)
+            self.assertIn(f'-tag:{sync.V7_TAG} -tag:in-easydict', query)
             phase = query.split('-tag:in-easydict')[1].strip()
-            return [n for n in self.phases[phase] if n not in self.tagged]
+            return [n for n in self.phases.get(phase, []) if n not in self.tagged]
         if action == 'notesInfo':
-            return [{'noteId': n, 'fields': {k: {'value': v} for k, v in self.notes[n].items()}}
+            return [{'noteId': n, 'tags': [], 'fields': {k: {'value': v} for k, v in self.notes[n].items()}}
                     for n in params['notes']]
 
     def run_enrich(self, fetch, generate=None, now=100):
-        generate = generate or (lambda word, gloss, config: {'lemma': word, 'Roots': 'r:' + word, 'Mnemonic': gloss})
+        generate = generate or (lambda word, gloss, config, hint='': {'lemma': word, 'Roots': 'r:' + word, 'Mnemonic': gloss})
         with patch.object(sync, 'WORDLIST_DECK', 'Parent::Oxford'):
             sync.enrich_wordlist(self.anki, {}, now, fetch, generate)
         return {p['note']['id']: p['note']['fields'] for a, p in self.calls if a == 'updateNoteFields'}
@@ -545,17 +703,19 @@ class WordListTests(unittest.TestCase):
         looked = []
         def fetch(word):
             looked.append(word)
-            if word == "o'clock":
+            if word == 'a':
                 raise ValueError('Youdao response has no "ec" entry')
             return {'Definition': 'def:' + word, 'Examples': 'ex:' + word}
         updates = self.run_enrich(fetch)
-        self.assertEqual(looked, ['hobby', 'like', 'a', "o'clock"])
+        # Note 4 is suspended (e.g. `known`) and skipped until it returns to study.
+        self.assertEqual(looked, ['hobby', 'like', 'a'])
         self.assertEqual(updates[1], {'Definition': 'def:hobby', 'Examples': 'ex:hobby',
                                       'Roots': 'r:hobby', 'Mnemonic': 'n. 爱好'})
         self.assertNotIn('Definition', updates[2])  # One sense of "like": keep the list's meaning.
         self.assertEqual(updates[2]['Examples'], 'ex:like')
-        self.assertEqual(updates[4], {'Roots': "r:o'clock", 'Mnemonic': 'adv. 点钟'})
-        self.assertEqual(self.tagged, [1, 2, 3, 4])
+        self.assertEqual(updates[3], {'Roots': 'r:a', 'Mnemonic': 'art. 一'})
+        self.assertNotIn(4, updates)
+        self.assertEqual(self.tagged, [1, 2, 3])
 
     def test_service_failure_waits_an_hour_without_tagging(self):
         def fetch(word):
@@ -564,7 +724,7 @@ class WordListTests(unittest.TestCase):
             return {}
         with self.assertLogs(level='WARNING'):
             self.run_enrich(fetch)
-        self.assertEqual(self.tagged, [1, 3, 4])
+        self.assertEqual(self.tagged, [1, 3])
         self.calls.clear()
         self.run_enrich(lambda word: self.fail('note 2 waits'), now=200)
         self.assertEqual(self.calls[-1][0], 'findNotes')

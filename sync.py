@@ -46,8 +46,8 @@ TIER_TAGS = 'freq-core freq-common freq-rare relookup wordlist phrase'
 MATURE_DAYS = 21
 LEECH_HINT_TAG = 'leech-hint'
 RICH_TAG = 'easydict-rich'  # Word-list notes that already carry the dictionary entry and hints.
-V7_TAG = 'card-v7'  # Notes carrying CoreGloss, Collocations, and BetterExample.
-AZURE_TAG = 'audio-az'  # Notes whose audio (and example audio) has been upgraded to Azure Neural TTS.
+V7_TAG = 'card-v8'  # Notes carrying POS-grouped CoreGloss, clean Related synonyms, Collocations, and BetterExample.
+AZURE_TAG = 'audio-az2'  # Notes upgraded to padded Azure Neural TTS (Multilingual words + DragonHD sentences).
 DEFAULT_AZURE_VOICES = [
     'en-US-Andrew:DragonHDLatestNeural',
     'en-US-Ava:DragonHDLatestNeural',
@@ -856,7 +856,11 @@ def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_
                 memory = call_memory(generate, word, clip(gloss, 200), config, hint=hint)
                 memory.pop('lemma', None)
                 merged = {**fields, **memory}
-                attach_example_audio(call, merged, speak_sentence)
+                if value('BetterExample') and 'easydict_azex2_' in value('BetterExample'):
+                    merged.pop('BetterExample', None)
+                    merged.pop('_example_text', None)
+                else:
+                    attach_example_audio(call, merged, speak_sentence)
             except AnkiUnavailable:
                 raise
             except Exception as exc:
@@ -888,7 +892,12 @@ def upgrade_lookup_notes(call, config, now, generate=memory_fields, budget=60, s
         try:
             fields = generate(word, gloss, config)
             fields.pop('lemma', None)
-            attach_example_audio(call, fields, speak_sentence)
+            existing_ex = note['fields'].get('BetterExample', {}).get('value', '')
+            if existing_ex and 'easydict_azex2_' in existing_ex:
+                fields.pop('BetterExample', None)
+                fields.pop('_example_text', None)
+            else:
+                attach_example_audio(call, fields, speak_sentence)
         except AnkiUnavailable:
             raise
         except Exception as exc:
@@ -985,7 +994,7 @@ def memorize(db, now, config, call=None, generate=memory_fields, speak_sentence=
 YOUDAO_VOICE = 'https://dict.youdao.com/dictvoice?type=2&audio='
 # Files this script synthesized with `say`; they are replaced once dictionary/neural audio exists.
 SPOKEN_AUDIO = re.compile(r'\[sound:easydict_[0-9a-f]{24}\.mp3\]')
-AZURE_AUDIO = re.compile(r'\[sound:easydict_az_[0-9a-f]{24}\.mp3\]')
+AZURE_AUDIO = re.compile(r'\[sound:easydict_az2_[0-9a-f]{24}\.mp3\]')
 
 
 def tts_config():
@@ -1016,10 +1025,17 @@ def pick_azure_voice(text, voices):
     return pool[idx]
 
 
-def azure_audio(text, directory, config, prefix='easydict_az_'):
-    """Synthesize natural neural speech via Azure Speech REST API (stdlib only, 24kHz mono MP3)."""
+def azure_audio(text, directory, config, prefix='easydict_az2_', is_sentence=False):
+    """Synthesize natural neural speech via Azure Speech REST API (stdlib only, 24kHz mono MP3).
+
+    Isolated words use MultilingualNeural + 220ms Leading-exact silence (DragonHD clips isolated
+    word onsets and ignores mstts:silence); full sentences use DragonHD + 200ms SSML break.
+    """
     voice = pick_azure_voice(text, config.get('voices'))
-    digest = hashlib.sha256(f'azure-v1:{voice}:{text}'.encode('utf-8')).hexdigest()[:24]
+    if not is_sentence and ':DragonHDLatestNeural' in voice:
+        voice = voice.replace(':DragonHDLatestNeural', 'MultilingualNeural')
+    mode = 'sent-v2' if is_sentence else 'word-v2'
+    digest = hashlib.sha256(f'azure-{mode}:{voice}:{text}'.encode('utf-8')).hexdigest()[:24]
     target = directory / f'{prefix}{digest}.mp3'
     if target.exists() and target.stat().st_size > 1000:
         return target
@@ -1030,8 +1046,13 @@ def azure_audio(text, directory, config, prefix='easydict_az_'):
         candidates.append(voice.replace(':DragonHDLatestNeural', 'MultilingualNeural'))
     last_error = None
     for candidate in candidates:
-        ssml = (f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="en-US">'
-                f'<voice name="{candidate}">{escaped}</voice></speak>').encode('utf-8')
+        if is_sentence:
+            inner = f'<break time="200ms"/>{escaped}'
+        else:
+            inner = f'<mstts:silence type="Leading-exact" value="220ms"/><mstts:silence type="Tailing-exact" value="150ms"/>{escaped}'
+        ssml = (f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+                f'xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="en-US">'
+                f'<voice name="{candidate}">{inner}</voice></speak>').encode('utf-8')
         request = urllib.request.Request(url, data=ssml, headers={
             'Ocp-Apim-Subscription-Key': config['key'],
             'Content-Type': 'application/ssml+xml',
@@ -1066,14 +1087,14 @@ def make_audio(word, config=None):
     cfg = config if config is not None else tts_config()
     if cfg:
         try:
-            return azure_audio(word, directory, cfg, prefix='easydict_az_')
+            return azure_audio(word, directory, cfg, prefix='easydict_az2_', is_sentence=False)
         except Exception as exc:
             logging.warning('Azure word audio fallback for %r: %s', word, exc)
     return youdao_audio(word, directory) or speak(word, directory)
 
 
 def make_sentence_audio(sentence, config=None):
-    """Synthesize a natural portable MP3 for an English example sentence (Azure Neural TTS)."""
+    """Synthesize a natural portable MP3 for an English example sentence (Azure DragonHD TTS)."""
     clean = ' '.join(html.unescape(re.sub(r'<[^>]+>', ' ', str(sentence or ''))).split())
     if not clean or len(clean) > 200 or not re.search(r'[A-Za-z]', clean):
         raise ValueError('Invalid example sentence')
@@ -1081,17 +1102,17 @@ def make_sentence_audio(sentence, config=None):
     directory.mkdir(parents=True, exist_ok=True)
     cfg = config if config is not None else tts_config()
     if cfg:
-        return azure_audio(clean, directory, cfg, prefix='easydict_azex_')
+        return azure_audio(clean, directory, cfg, prefix='easydict_azex2_', is_sentence=True)
     return speak(clean, directory, prefix='easydict_ex_')
 
 
 def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_sentence=None):
-    """Gradually upgrade active lookup & word-list cards to multi-voice Azure Neural TTS."""
+    """Gradually upgrade active lookup & word-list cards to padded multi-voice Azure Neural TTS."""
     started = time.monotonic()
     directory = ROOT / 'audio'
     directory.mkdir(parents=True, exist_ok=True)
-    synth_word = synth_word or (lambda text: azure_audio(text, directory, tts, prefix='easydict_az_'))
-    synth_sentence = synth_sentence or (lambda text: azure_audio(text, directory, tts, prefix='easydict_azex_'))
+    synth_word = synth_word or (lambda text: azure_audio(text, directory, tts, prefix='easydict_az2_', is_sentence=False))
+    synth_sentence = synth_sentence or (lambda text: azure_audio(text, directory, tts, prefix='easydict_azex2_', is_sentence=True))
     queries = []
     if WORDLIST_DECK:
         queries.append(f'deck:"{WORDLIST_DECK}" -is:new -is:suspended -tag:in-easydict -tag:{AZURE_TAG}')
@@ -1122,7 +1143,7 @@ def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_senten
                         if 'Listen' in note['fields'] and value('Listen'):
                             updates['Listen'] = sound
                 better = value('BetterExample')
-                if better and 'easydict_azex_' not in better:
+                if better and 'easydict_azex2_' not in better:
                     sentence = extract_example_sentence(better)
                     if sentence:
                         ex_path = synth_sentence(sentence)
@@ -1133,7 +1154,7 @@ def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_senten
                 if updates:
                     call('updateNoteFields', note={'id': note_id, 'fields': updates})
                 call('addTags', notes=[note_id], tags=AZURE_TAG)
-                logging.info('Upgraded audio to Azure Neural for note %s', note_id)
+                logging.info('Upgraded audio to Azure Neural v2 for note %s', note_id)
             except AnkiUnavailable:
                 raise
             except Exception as exc:

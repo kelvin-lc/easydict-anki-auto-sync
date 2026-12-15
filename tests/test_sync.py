@@ -462,16 +462,21 @@ class AudioSourceTests(unittest.TestCase):
             cfg = {'key': 'fake-key', 'region': 'centralus', 'voices': voices}
             with patch.object(sync.urllib.request, 'urlopen', return_value=Reply(b'x' * 2000)) as opened:
                 path = sync.azure_audio('skirt', folder, cfg)
-                self.assertTrue(path.name.startswith('easydict_az_'))
+                self.assertTrue(path.name.startswith('easydict_az2_'))
                 self.assertEqual(sync.azure_audio('skirt', folder, cfg), path)  # cached
                 self.assertEqual(opened.call_count, 1)
+                ssml_sent = opened.call_args[0][0].data.decode('utf-8')
+                self.assertIn('MultilingualNeural', ssml_sent)
+                self.assertIn('Leading-exact', ssml_sent)
 
-            # DragonHD 404 falls back cleanly to MultilingualNeural
+            # DragonHD sentence 404 falls back cleanly to MultilingualNeural and keeps 200ms break
             not_found = urllib.error.HTTPError('u', 404, 'no dragonhd', {}, None)
             with patch.object(sync.urllib.request, 'urlopen', side_effect=[not_found, Reply(b'x' * 2000)]) as opened:
-                fb = sync.azure_audio('fallback', folder, {'key': 'k', 'region': 'eastus', 'voices': ['en-US-Ava:DragonHDLatestNeural']})
+                fb = sync.azure_audio('A test sentence.', folder, {'key': 'k', 'region': 'eastus', 'voices': ['en-US-Ava:DragonHDLatestNeural']},
+                                      prefix='easydict_azex2_', is_sentence=True)
                 self.assertTrue(fb.exists())
                 self.assertEqual(opened.call_count, 2)
+                self.assertIn('<break time="200ms"/>', opened.call_args_list[0][0][0].data.decode('utf-8'))
 
             # Click-to-play example audio never renders [sound:...] directly in BetterExample
             ex_html = '<div class="example"><div>The path <b>skirts</b> the edge.</div><div class="translation">小路沿边缘延伸。</div></div>'

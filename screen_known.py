@@ -16,7 +16,7 @@ import secrets
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from sync import AnkiUnavailable, api
+from sync import AnkiUnavailable, RANKS, api, list_word, stems
 
 KNOWN_TAG = 'known'
 HEARD_TAG = 'heard'
@@ -31,6 +31,11 @@ def text(value):
     return ' '.join(value.split())
 
 
+def word_rank(word):
+    head = list_word(word)
+    return min((RANKS[s] for s in stems(head) if s in RANKS), default=99999)
+
+
 def build_items(notes, suspended):
     """Words to screen, plus how many were hidden because they are suspended for other reasons."""
     items, hidden = [], 0
@@ -43,9 +48,11 @@ def build_items(notes, suspended):
             hidden += 1  # e.g. tagged in-easydict: the lookup deck already teaches it.
             continue
         sound = re.search(r'\[sound:([^\]]+)\]', value('Audio'))
-        items.append({'id': item['noteId'], 'word': text(value('Word')), 'meaning': text(value('Meaning')),
+        word = text(value('Word'))
+        items.append({'id': item['noteId'], 'word': word, 'meaning': text(value('Meaning')),
                       'usage': text(value('Usage')), 'level': text(value('Level')) or '其他',
-                      'audio': sound[1] if sound else '', 'known': known, 'heard': HEARD_TAG in tags})
+                      'audio': sound[1] if sound else '', 'known': known,
+                      'heard': HEARD_TAG in tags, 'rank': word_rank(word)})
     rank = lambda level: LEVELS.index(level) if level in LEVELS else len(LEVELS)
     items.sort(key=lambda i: (rank(i['level']), i['word'].lower()))
     return items, hidden
@@ -65,17 +72,23 @@ def apply_changes(call, known, unknown, allowed):
 
 
 def mark_heard(call, note_id, heard, undo=False):
-    """Record one listening check of a known word; undo reverses the previous call."""
+    """Record one listening check of a known word; undo reverses the previous call.
+
+    Missed words get AudioOnly=1 so they return to Anki as pure listening cards,
+    whereas sight-unknown words remain bimodal (word + audio).
+    """
     cards = lambda: call('findCards', query=f'nid:{note_id}')
     if heard:
         call('removeTags' if undo else 'addTags', notes=[note_id], tags=HEARD_TAG)
     elif undo:
         call('removeTags', notes=[note_id], tags=AURAL_TAG)
         call('addTags', notes=[note_id], tags=KNOWN_TAG)
+        call('updateNoteFields', note={'id': note_id, 'fields': {'AudioOnly': ''}})
         call('suspend', cards=cards())
     else:
         call('removeTags', notes=[note_id], tags=KNOWN_TAG)
         call('addTags', notes=[note_id], tags=AURAL_TAG)
+        call('updateNoteFields', note={'id': note_id, 'fields': {'AudioOnly': '1'}})
         call('unsuspend', cards=cards())
 
 

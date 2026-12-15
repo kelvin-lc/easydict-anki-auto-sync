@@ -36,6 +36,14 @@ h1 { font-family: var(--serif); font-weight: 700; font-size: clamp(1.5rem, 3vw, 
 
 main { flex: 1; width: 100%; max-width: calc(40rem + 2 * var(--gutter)); margin: 0 auto; padding: 1.5rem var(--gutter) 2rem; }
 .progress { display: flex; justify-content: space-between; gap: 1rem; color: var(--pencil); font-size: .875rem; font-variant-numeric: tabular-nums; }
+.filters { display: flex; gap: .4rem; flex-wrap: wrap; margin: 0 0 1rem; }
+.chip {
+  background: none; border: 1px solid var(--rule); border-radius: 999px;
+  padding: .25rem .75rem; font-size: .8125rem; color: var(--pencil);
+  font-variant-numeric: tabular-nums;
+}
+.chip[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: #fff; }
+.chip:disabled { opacity: .4; cursor: default; }
 .meter { height: 3px; background: var(--rule); border-radius: 2px; margin: .5rem 0 0; overflow: hidden; }
 .meter span { display: block; height: 100%; width: 0; background: var(--ink); transition: width .3s; }
 
@@ -103,11 +111,12 @@ main { flex: 1; width: 100%; max-width: calc(40rem + 2 * var(--gutter)); margin:
 <header>
   <div class="head">
     <h1>用耳朵再筛一遍</h1>
-    <p class="lede">这些词你看着认识。现在只听发音：能马上听出是哪个词、知道意思，才算听出来了。没听出的词会回到 Anki，变成听音卡。<a href="/">回到按拼写筛选</a></p>
+    <p class="lede">这些词你看着认识。现在只听发音：能马上听出是哪个词、知道意思，才算听出来了。没听出的词会以纯听音卡回到 Anki（默认每 50 词一小节，随时可停）。<a href="/">回到按拼写筛选</a></p>
   </div>
 </header>
 
 <main id="main">
+  <div class="filters" id="filters" role="group" aria-label="按级别筛选"></div>
   <div class="progress"><span id="position"></span><span id="tally"></span></div>
   <div class="meter"><span id="meter"></span></div>
 
@@ -140,9 +149,14 @@ main { flex: 1; width: 100%; max-width: calc(40rem + 2 * var(--gutter)); margin:
 const CONFIG = __CONFIG__;
 const $ = (id) => document.getElementById(id);
 
-let queue = [];       // known words with audio not yet checked by ear, A1 first
+const BATCH_SIZE = 50;
+let allPool = [];     // all known words with audio not yet checked by ear
+let levelFilter = 'ALL';
+let queue = [];       // filtered queue for current level
 let total = 0;
 let index = 0;
+let batchDone = 0;
+let paused = false;
 let revealed = false;
 let busy = false;
 let last = null;      // { item, heard } for undo
@@ -157,25 +171,62 @@ function toast(message) {
   toastTimer = setTimeout(() => $('toast').classList.remove('show'), 3200);
 }
 
+function renderFilters() {
+  const levels = ['ALL', ...new Set(allPool.map((item) => item.level))];
+  $('filters').replaceChildren(...levels.map((lv) => {
+    const count = lv === 'ALL' ? allPool.length : allPool.filter((i) => i.level === lv).length;
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'chip';
+    chip.setAttribute('aria-pressed', String(lv === levelFilter));
+    chip.textContent = (lv === 'ALL' ? '全部' : lv) + ` (${count})`;
+    chip.onclick = () => selectLevel(lv);
+    return chip;
+  }));
+}
+
+function selectLevel(lv) {
+  if (audio) audio.pause();
+  $('speaker').classList.remove('playing');
+  levelFilter = lv;
+  queue = lv === 'ALL' ? allPool.slice() : allPool.filter((i) => i.level === lv);
+  total = queue.length;
+  index = 0;
+  batchDone = 0;
+  paused = false;
+  revealed = false;
+  last = null;
+  $('undo').disabled = true;
+  $('answer').hidden = true;
+  renderFilters();
+  if (!total) return finish('这一级没有待听的词', '已标“认识”的词都听过一遍了。');
+  $('speaker').disabled = true;
+  $('cue').textContent = `${lv === 'ALL' ? '全部' : lv} 共 ${total} 个词（每 ${BATCH_SIZE} 词一小节）。按开始后自动播放第一个。`;
+  const start = button('start', '开始', '空格', begin, true);
+  $('actions').replaceChildren(start);
+  start.focus();
+  updateProgress();
+}
+
 async function load() {
   try {
     const response = await fetch('/api/words');
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || '读取失败');
-    queue = data.items.filter((item) => item.known && !item.heard && item.audio);
-    total = queue.length;
-    if (!total) return finish('没有要听的词了', '已标“认识”的词都听过一遍了。');
-    $('cue').textContent = `共 ${total} 个词。按开始后自动播放第一个。`;
-    $('start').disabled = false;
-    $('start').onclick = begin;
-    $('start').focus();
-    updateProgress();
+    allPool = data.items.filter((item) => item.known && !item.heard && item.audio);
+    if (!allPool.length) {
+      renderFilters();
+      return finish('没有要听的词了', '已标“认识”的词都听过一遍了。');
+    }
+    const firstLevel = allPool[0].level;
+    selectLevel(firstLevel);
   } catch (error) {
     finish('读不到词表', error.message === 'Failed to fetch' ? '本页的服务已停止。在终端重新运行 python3 screen_known.py --listen。' : error.message);
   }
 }
 
 function begin() {
+  paused = false;
   $('actions').replaceChildren(button('reveal', '看答案', '空格', reveal, true));
   $('speaker').disabled = false;
   show();
@@ -246,11 +297,25 @@ async function judge(heard) {
   busy = true;
   try {
     await send({ id: item.id, heard });
+    allPool = allPool.filter((entry) => entry.id !== item.id);
     tally[heard ? 'heard' : 'missed'] += 1;
     last = { item, heard };
     $('undo').disabled = false;
     index += 1;
-    show();
+    batchDone += 1;
+    renderFilters();
+    if (index < total && batchDone >= BATCH_SIZE) {
+      batchDone = 0;
+      paused = true;
+      revealed = false;
+      $('answer').hidden = true;
+      $('speaker').disabled = true;
+      $('cue').textContent = `这一小节 ${BATCH_SIZE} 词完成（剩余 ${total - index} 个）。可以休息，或继续下一组。`;
+      $('actions').replaceChildren(button('start', '继续下一组', '空格', begin, true));
+      updateProgress();
+    } else {
+      show();
+    }
   } catch (error) {
     toast(error.message === 'Failed to fetch' ? '没保存上：本页的服务已停止' : '没保存上：' + error.message);
   } finally {
@@ -263,12 +328,16 @@ async function undo() {
   busy = true;
   try {
     await send({ id: last.item.id, heard: last.heard, undo: true });
+    allPool.unshift(last.item);
     tally[last.heard ? 'heard' : 'missed'] -= 1;
     index -= 1;
+    batchDone = Math.max(0, batchDone - 1);
+    paused = false;
     queue[index] = last.item;
     last = null;
     $('undo').disabled = true;
     $('speaker').disabled = false;
+    renderFilters();
     show();
     toast('已撤销，再听一遍');
   } catch (error) {

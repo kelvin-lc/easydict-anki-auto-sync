@@ -701,7 +701,9 @@ class LeechTests(unittest.TestCase):
 
 class WordListTests(unittest.TestCase):
     def setUp(self):
-        sync._wordlist_retry.clear()
+        for state in (sync._wordlist_retry, sync._azure_retry, sync._held):
+            state.clear()
+            self.addCleanup(state.clear)
         self.calls, self.tagged = [], []
         self.notes = {
             1: {'Word': 'hobby', 'Meaning': 'n. 爱好', 'Hint': ''},
@@ -769,6 +771,10 @@ class WordListTests(unittest.TestCase):
         with patch.object(sync.time, 'monotonic', side_effect=[0, 0, 500, 500, 500]):
             updates = self.run_enrich(lambda word: {})
         self.assertEqual(list(updates), [1])
+        with patch.object(sync, 'WORDLIST_DECK', 'Parent::Oxford'):
+            self.assertTrue(sync.enrich_wordlist(self.anki, {}, 100, budget=-1))  # Work left: scan again soon.
+            self.upcoming = []
+            self.assertFalse(sync.enrich_wordlist(self.anki, {}, 100, budget=-1))
 
     def test_lookahead_caps_upcoming_new_cards(self):
         updates = self.run_enrich(lambda word: {}, lookahead=1)
@@ -786,6 +792,8 @@ class WordListTests(unittest.TestCase):
                 return sync.PROFILE
             if action == 'guiCurrentCard':
                 return {'cardId': 42}
+            if action == 'findNotes':
+                return []
             raise AssertionError(f'Unexpected write while reviewing: {action}')
         with tempfile.TemporaryDirectory() as directory:
             db = sync.connect(pathlib.Path(directory) / 'queue.sqlite3')
@@ -798,6 +806,84 @@ class WordListTests(unittest.TestCase):
         self.assertIn('guiCurrentCard', calls)
         self.assertNotIn('updateNoteFields', calls)
         self.assertNotIn('addTags', calls)
+
+    def test_work_done_during_a_review_is_written_when_the_reviewer_closes(self):
+        reviewing = [True]
+        writes = ('updateNoteFields', 'addTags', 'removeTags')
+        def anki(action, **params):
+            if action == 'guiCurrentCard':
+                return {'cardId': 42} if reviewing[0] else None
+            if action == 'storeMediaFile':
+                return params['filename']
+            if action == 'findNotes' and f'-tag:{sync.AZURE_TAG}' in params['query'] and '-is:new' in params['query']:
+                self.calls.append((action, params))
+                return [1]
+            return self.anki(action, **params)
+        looked = []
+        def fetch(word):
+            looked.append(word)
+            return {'Definition': 'def:' + word}
+        def generate(word, gloss, config, hint=''):
+            return {'lemma': word, 'BetterExample': f'<div class="example"><div>My {word}.</div></div>'}
+        def azure():
+            return sync.upgrade_azure_audio(anki, {}, 100, synth_word=lambda w: pathlib.Path('easydict_az2_w.mp3'),
+                                            synth_sentence=lambda s: pathlib.Path('easydict_azex2_s.mp3'))
+        with patch.object(sync, 'WORDLIST_DECK', 'Parent::Oxford'), patch.object(sync, 'tts_config', return_value=None), \
+                tempfile.TemporaryDirectory() as directory, patch.object(sync, 'ROOT', pathlib.Path(directory)):
+            for _ in range(2):  # A second scan in the same review must not generate anything again.
+                sync.enrich_wordlist(anki, {}, 100, fetch, generate)
+                azure()
+        self.assertEqual(looked, ['hobby', 'like', 'a'])
+        self.assertFalse([a for a, _ in self.calls if a in writes])
+        reviewing[0] = False
+        sync.flush_held(anki)
+        updates = {p['note']['id']: p['note']['fields'] for a, p in self.calls if a == 'updateNoteFields'}
+        self.assertEqual(sorted(updates), [1, 2, 3])
+        # The audio step built on the held example instead of the note's old fields.
+        self.assertIn('My hobby.', updates[1]['BetterExample'])
+        self.assertIn('src="easydict_azex2_s.mp3"', updates[1]['BetterExample'])
+        self.assertEqual(updates[1]['Audio'], '[sound:easydict_az2_w.mp3]')
+        self.assertIn(('addTags', {'notes': [1], 'tags': f'{sync.AZURE_TAG} {sync.V7_TAG} {sync.RICH_TAG}'}), self.calls)
+        self.assertEqual(sync._held, {})
+
+    def test_held_notes_survive_anki_closing_but_not_a_rejected_write(self):
+        sync._held[1] = {'fields': {'Roots': 'r'}, 'add': {'t'}, 'remove': set()}
+        def closed(action, **params):
+            raise sync.AnkiUnavailable('closed')
+        with patch.object(sync.time, 'sleep'), patch.object(sync.time, 'monotonic', side_effect=[0, 0, 9]):
+            sync.wait(5, closed)
+        self.assertIn(1, sync._held)
+        def rejecting(action, **params):
+            if action == 'updateNoteFields':
+                raise RuntimeError('note not found')
+        with self.assertLogs(level='WARNING'):
+            sync.flush_held(rejecting)
+        self.assertEqual(sync._held, {})
+        self.assertGreater(sync._wordlist_retry[1], time.time())  # Not regenerated on every scan.
+
+    def test_older_cards_with_example_audio_get_a_play_button(self):
+        old = '<div class="example"><div>A <b>drama</b> club.</div><div class="translation">戏剧社。</div></div>'
+        written, reviewing = [], [False]
+        def anki(action, **params):
+            if action == 'findNotes':
+                self.assertIn('-BetterExample:*ex-play*', params['query'])
+                return [5, 6]
+            if action == 'notesInfo':
+                return [{'noteId': 5, 'fields': {'BetterExample': {'value': old},
+                                                 'ExampleAudio': {'value': '[sound:easydict_ex_1.mp3]'}}},
+                        {'noteId': 6, 'fields': {'BetterExample': {'value': old}, 'ExampleAudio': {'value': 'junk'}}}]
+            if action == 'guiCurrentCard':
+                return reviewing[0]
+            self.assertEqual(action, 'updateNoteFields')
+            written.append(params['note'])
+        sync.add_missing_example_buttons(anki)
+        self.assertEqual([n['id'] for n in written], [5])
+        self.assertIn('class="ex-play"', written[0]['fields']['BetterExample'])
+        self.assertIn('src="easydict_ex_1.mp3"', written[0]['fields']['BetterExample'])
+        self.assertIn('戏剧社。', written[0]['fields']['BetterExample'])
+        reviewing[0] = True
+        sync.add_missing_example_buttons(anki)
+        self.assertEqual(len(written), 1)
 
     def test_leech_hints_cover_word_list_notes(self):
         queries = []

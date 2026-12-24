@@ -58,6 +58,7 @@ DEFAULT_AZURE_VOICES = [
     'en-US-Emma:DragonHDLatestNeural',
 ]
 WORDLIST_SECONDS = 120  # Per scan, so new lookups are not held up by background backfill.
+HELD_CHECK_SECONDS = 5  # How often to look for a gap between reviews while finished notes wait to be written.
 RELOOKUP_SECONDS = 3600
 APPLE_EPOCH = 978307200  # Easydict timestamps count seconds from 2001-01-01.
 # Bump when CSS or templates change; existing note types are refreshed once.
@@ -839,6 +840,68 @@ def is_reviewing(call):
         return False
 
 
+_held = {}  # note id -> {'fields', 'add', 'remove'}: finished background work waiting for the reviewer to close.
+
+
+def load_note(call, note_id):
+    """Read a note as it will look once its held write lands, so later steps build on that."""
+    note = (call('notesInfo', notes=[note_id]) or [None])[0]
+    if not note or not note.get('fields'):
+        return None
+    held = _held.get(note_id)
+    if held:
+        note['fields'].update({name: {'value': value} for name, value in held['fields'].items()})
+        note['tags'] = sorted((set(note.get('tags') or []) | held['add']) - held['remove'])
+    return note
+
+
+def save_note(call, note_id, fields, add, remove=()):
+    """Queue a finished note and write it now unless a card is open in the reviewer."""
+    held = _held.setdefault(note_id, {'fields': {}, 'add': set(), 'remove': set()})
+    held['fields'].update(fields)
+    held['add'] |= set(add)
+    held['remove'] |= set(remove)
+    flush_held(call)
+
+
+def flush_held(call):
+    """Write held notes until the user opens a card; Anki closing keeps the rest for next time."""
+    for note_id, held in list(_held.items()):
+        if is_reviewing(call):
+            return
+        try:
+            if held['fields']:
+                call('updateNoteFields', note={'id': note_id, 'fields': held['fields']})
+            if held['add']:
+                call('addTags', notes=[note_id], tags=' '.join(sorted(held['add'])))
+            if held['remove']:
+                call('removeTags', notes=[note_id], tags=' '.join(sorted(held['remove'])))
+        except AnkiUnavailable:
+            raise
+        except Exception as exc:  # e.g. the note was deleted; do not pay to regenerate it on every scan.
+            _wordlist_retry[note_id] = _azure_retry[note_id] = time.time() + 3600
+            logging.warning('Update dropped for note %s: %s', note_id, exc)
+        del _held[note_id]
+
+
+def add_missing_example_buttons(call):
+    """Older cards have example audio but no play button in BetterExample; add it without any network work."""
+    scope = f'note:"{MODEL}"' + (f' OR deck:"{WORDLIST_DECK}"' if WORDLIST_DECK else '')
+    ids = call('findNotes', query=f'({scope}) ExampleAudio:_* BetterExample:_* -BetterExample:*ex-play*') or []
+    for start in range(0, len(ids), 100):
+        for note in call('notesInfo', notes=ids[start:start + 100]) or []:
+            if not note or not note.get('fields') or note['noteId'] in _held:
+                continue
+            value = lambda name: note['fields'].get(name, {}).get('value', '')
+            sound = re.fullmatch(r'\[sound:([^\[\]]+)\]', value('ExampleAudio').strip())
+            better = embed_example_audio(value('BetterExample'), html.unescape(sound[1])) if sound else ''
+            if 'ex-play' not in better:
+                continue
+            if is_reviewing(call):
+                return
+            call('updateNoteFields', note={'id': note['noteId'], 'fields': {'BetterExample': better}})
+
+
 def wordlist_new_batch(call, tag, lookahead):
     """Return upcoming un-suspended new word-list notes needed to keep `lookahead` cards pre-warmed."""
     base = f'deck:"{WORDLIST_DECK}" is:new -is:suspended -tag:in-easydict'
@@ -857,6 +920,8 @@ def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_
 
     Cards already in study go first, then up to `lookahead` upcoming new cards so unscreened words
     far in the future do not burn LLM/TTS quota. Suspended cards (`known`) are skipped until active.
+    Runs during reviews too: results are held and written once the reviewer closes.
+    Returns True when the budget ran out with notes left.
     """
     started = time.monotonic()
     study_query = f'deck:"{WORDLIST_DECK}" -tag:{V7_TAG} -tag:in-easydict -is:new -is:suspended'
@@ -864,14 +929,12 @@ def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_
                wordlist_new_batch(call, V7_TAG, lookahead))
     for note_ids in batches:
         for note_id in note_ids:
-            if time.monotonic() - started > budget:
-                return
-            if _wordlist_retry.get(note_id, 0) > now:
+            if _wordlist_retry.get(note_id, 0) > now or V7_TAG in _held.get(note_id, {}).get('add', ()):
                 continue
-            if is_reviewing(call):
-                return
-            note = (call('notesInfo', notes=[note_id]) or [None])[0]
-            if not note or not note.get('fields'):
+            if time.monotonic() - started > budget:
+                return True
+            note = load_note(call, note_id)
+            if not note:
                 continue
             value = lambda name: note['fields'].get(name, {}).get('value', '')
             tags = set(note.get('tags') or [])
@@ -902,11 +965,9 @@ def enrich_wordlist(call, config, now, fetch=dictionary_fields, generate=memory_
                 _wordlist_retry[note_id] = now + 3600
                 logging.warning('Word-list enrichment deferred for note %s: %s', note_id, exc)
                 continue
-            call('updateNoteFields', note={'id': note_id, 'fields': merged})
-            call('addTags', notes=[note_id], tags=f'{RICH_TAG} {V7_TAG}')
-            if LEGACY_V7_TAG in tags:
-                call('removeTags', notes=[note_id], tags=LEGACY_V7_TAG)
+            save_note(call, note_id, merged, {RICH_TAG, V7_TAG}, {LEGACY_V7_TAG} & tags)
             logging.info('Enriched word-list note %s', note_id)
+    return False
 
 
 def upgrade_lookup_notes(call, config, now, generate=memory_fields, budget=60, speak_sentence=None):
@@ -1153,7 +1214,10 @@ def make_sentence_audio(sentence, config=None):
 
 def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_sentence=None,
                         lookahead=WORDLIST_LOOKAHEAD):
-    """Gradually upgrade active lookup & up to `lookahead` upcoming word-list cards to padded Azure Neural TTS."""
+    """Gradually upgrade active lookup & up to `lookahead` upcoming word-list cards to padded Azure Neural TTS.
+
+    Like enrich_wordlist, holds writes during reviews and returns True when the budget ran out with notes left.
+    """
     started = time.monotonic()
     directory = ROOT / 'audio'
     directory.mkdir(parents=True, exist_ok=True)
@@ -1167,14 +1231,12 @@ def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_senten
         batches.append(wordlist_new_batch(call, AZURE_TAG, lookahead))
     for note_ids in batches:
         for note_id in note_ids:
-            if time.monotonic() - started > budget:
-                return
-            if _azure_retry.get(note_id, 0) > now:
+            if _azure_retry.get(note_id, 0) > now or AZURE_TAG in _held.get(note_id, {}).get('add', ()):
                 continue
-            if is_reviewing(call):
-                return
-            note = (call('notesInfo', notes=[note_id]) or [None])[0]
-            if not note or not note.get('fields'):
+            if time.monotonic() - started > budget:
+                return True
+            note = load_note(call, note_id)
+            if not note:
                 continue
             value = lambda name: note['fields'].get(name, {}).get('value', '')
             word = list_word(value('Word'))
@@ -1199,17 +1261,14 @@ def upgrade_azure_audio(call, tts, now, budget=45, synth_word=None, synth_senten
                         if ex_name and not any(c in ex_name for c in '[]\r\n'):
                             updates['ExampleAudio'] = f'[sound:{ex_name}]'
                             updates['BetterExample'] = embed_example_audio(better, ex_name)
-                if updates:
-                    call('updateNoteFields', note={'id': note_id, 'fields': updates})
-                call('addTags', notes=[note_id], tags=AZURE_TAG)
-                if LEGACY_AZURE_TAG in set(note.get('tags') or []):
-                    call('removeTags', notes=[note_id], tags=LEGACY_AZURE_TAG)
+                save_note(call, note_id, updates, {AZURE_TAG}, {LEGACY_AZURE_TAG} & set(note.get('tags') or []))
                 logging.info('Upgraded audio to Azure Neural v2 for note %s', note_id)
             except AnkiUnavailable:
                 raise
             except Exception as exc:
                 _azure_retry[note_id] = now + 3600
                 logging.warning('Azure audio upgrade deferred for note %s: %s', note_id, exc)
+    return False
 
 
 def youdao_audio(word, directory):
@@ -1479,6 +1538,7 @@ def sync(db, now, call=api, config=llm_config):
         raise RuntimeError(f'Waiting for Anki profile {PROFILE}')
     if is_reviewing(call):
         return 0
+    flush_held(call)  # Before a lookup note can be renamed to its lemma.
     call('createDeck', deck=DECK)
     if MODEL not in call('modelNames'):
         call('createModel', modelName=MODEL, inOrderFields=['Word', 'Meaning'],
@@ -1554,28 +1614,47 @@ def remind(db, now, call=api, alert=show_alert):
 
 
 def tend(db, now, call=api, config=llm_config, tts=tts_config):
-    """Work that does not wait for new lookups: reminder, model updates, v7/Azure backfill, leech hints."""
+    """Work that does not wait for new lookups: reminder, model updates, v7/Azure backfill, leech hints.
+
+    Returns True while upcoming cards still need work, so the next scan starts sooner.
+    """
     remind(db, now, call)
     settings = config()
     azure = tts()
     try:
         if call('getActiveProfile') != PROFILE:
             return
-        if is_reviewing(call):
-            return
-        ensure_model_style(call)
-        if WORDLIST_DECK:
-            style_wordlist(call)
-            sync_wordlist_aural(call)
-        if settings:
-            coach_leeches(call, settings, now)
-            upgrade_lookup_notes(call, settings, now, budget=WORDLIST_SECONDS // 3)
+        more = False
+        if not is_reviewing(call):
+            flush_held(call)
+            ensure_model_style(call)
             if WORDLIST_DECK:
-                enrich_wordlist(call, settings, now, budget=WORDLIST_SECONDS // 3)
+                style_wordlist(call)
+                sync_wordlist_aural(call)
+            add_missing_example_buttons(call)
+            if settings:
+                coach_leeches(call, settings, now)
+                upgrade_lookup_notes(call, settings, now, budget=WORDLIST_SECONDS // 3)
+        # A review session can fill all the time Anki is open, so the slow network work must not wait for it.
+        if settings and WORDLIST_DECK:
+            more = bool(enrich_wordlist(call, settings, now, budget=WORDLIST_SECONDS // 3))
         if azure:
-            upgrade_azure_audio(call, azure, now, budget=WORDLIST_SECONDS // 3)
+            more = bool(upgrade_azure_audio(call, azure, now, budget=WORDLIST_SECONDS // 3)) or more
+        return more
     except AnkiUnavailable:
         pass  # Anki is closed; try again on the next scan.
+
+
+def wait(seconds, call=api):
+    """Sleep until the next scan, writing held notes as soon as the reviewer closes."""
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        time.sleep(min(left, HELD_CHECK_SECONDS) if _held else left)
+        if _held:
+            try:
+                flush_held(call)
+            except AnkiUnavailable:
+                pass  # Anki is closed; keep the notes for its next start.
 
 
 def main():
@@ -1593,6 +1672,7 @@ def main():
     db = connect(ROOT / 'queue.sqlite3')
     last_error = None
     while True:
+        more = False
         try:
             now = time.time()
             collect(db, read_history(), now)
@@ -1609,13 +1689,13 @@ def main():
                 last_error = error
         try:
             # Runs even when the scan above failed, e.g. with Anki closed.
-            tend(db, time.time())
+            more = tend(db, time.time())
             report('Background card work', None)
         except Exception as exc:
             report('Background card work', f'Reminder, word-list or leech work failed: {exc}')
         if args.once:
             break
-        time.sleep(POLL_SECONDS)
+        wait(HELD_CHECK_SECONDS if more else POLL_SECONDS)
 
 
 if __name__ == '__main__':

@@ -136,7 +136,7 @@ python3 install.py --deck "英语::Easydict 生词" --wordlist-deck "英语::Oxf
 - **真正不认识的新词**（`AudioOnly` 为空）：正面显示**单词 + 音标 + 自动发音**（双模态编码，避免陌生词纯听音过载）。
 - **看着认识但听不出的词**（由 `screen_known.py --listen` 标为 `aural` 并写入 `AudioOnly=1`）：正面只显示居中大播放按钮、**纯听音不显拼写**，精准训练耳朵。
 
-为此该笔记类型会新增查词卡的字段（`Phonetic`、`Definition`、`Examples`、`Roots`、`Mnemonic`、`CoreGloss`、`Collocations`、`BetterExample`、`AudioOnly` 等）。配置了模型服务时，后台按“在学的卡 → 未来最多 100 张待学新卡”滚动预热有道词典条目、按词性分行的高频义项、高频搭配、i+1 例句、常用近/反义词以及有效英语词根与助记（打上 `easydict-rich`、`card-v8` 标签），**跳过已暂停的 `known` 词，也不提前白刷尚未筛过的远期新卡**以节省额度。有 `Hint` 的笔记只考一个义项，保留词表自己的 `Meaning` 并按 `Hint` 定向生成搭配与例句。新增字段属于结构改动，Anki 下次同步时可能要求完整同步，选上传即可。改动前请在 Anki 中备份自定义模板。
+为此该笔记类型会新增查词卡的字段（`Phonetic`、`Definition`、`Examples`、`Roots`、`Mnemonic`、`CoreGloss`、`Collocations`、`BetterExample`、`AudioOnly` 等）。配置了模型服务时，后台按“在学的卡 → 未来最多 100 张待学新卡”滚动预热有道词典条目、按词性分行的高频义项、高频搭配、i+1 例句、常用近/反义词以及有效英语词根与助记（打上 `easydict-rich`、`card-v8` 标签），**跳过已暂停的 `known` 词，也不提前白刷尚未筛过的远期新卡**以节省额度。复习时后台照常生成内容，但先暂存、不写入 Anki，等你离开复习界面几秒内再写入，以免打断发音；预热没做完时会连续处理，不等下一轮扫描。有 `Hint` 的笔记只考一个义项，保留词表自己的 `Meaning` 并按 `Hint` 定向生成搭配与例句。新增字段属于结构改动，Anki 下次同步时可能要求完整同步，选上传即可。改动前请在 Anki 中备份自定义模板。
 
 **划掉已经认识的词。** 词表里有很多你早就认识的词，可以先筛一遍（支持按字母或**按词频高频优先**排序）：
 

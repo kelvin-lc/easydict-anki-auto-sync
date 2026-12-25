@@ -62,7 +62,7 @@ HELD_CHECK_SECONDS = 5  # How often to look for a gap between reviews while fini
 RELOOKUP_SECONDS = 3600
 APPLE_EPOCH = 978307200  # Easydict timestamps count seconds from 2001-01-01.
 # Bump when CSS or templates change; existing note types are refreshed once.
-STYLE_VERSION = 'easydict-card-v12'
+STYLE_VERSION = 'easydict-card-v13'
 CSS = '''/* ''' + STYLE_VERSION + ''' */
 * { box-sizing: border-box; }
 .card {
@@ -283,7 +283,7 @@ DETAILS = '''<div class="entry"><hr id="answer">
 {{^Roots}}{{#Mnemonic}}<div class="memory"><div><span class="label">助记</span>{{Mnemonic}}</div></div>{{/Mnemonic}}{{/Roots}}
 <div class="ref-grid">{{#Family}}<details class="extra ref-open" open><summary>同根词</summary><div class="family">{{Family}}</div></details>{{/Family}}{{#Related}}<details class="extra ref-open" open><summary>近义词</summary><div class="related">{{Related}}</div></details>{{/Related}}</div>
 <div class="ref-collapsed">{{#CoreGloss}}{{#Definition}}<details class="extra"><summary>词典详释</summary><div class="definitions">{{Definition}}</div>{{#Examples}}<div class="dict-examples">{{Examples}}</div>{{/Examples}}</details>{{/Definition}}{{/CoreGloss}}{{#Forms}}<details class="extra"><summary>词形变化</summary><div class="forms">{{Forms}}</div></details>{{/Forms}}</div>
-{{#Source}}<div class="source">{{Source}}</div>{{/Source}}</div><script>(function(){var cur;document.querySelectorAll('.ex-play').forEach(function(b){b.onmousedown=function(e){e.stopPropagation();};b.onclick=function(e){e.stopPropagation();b.blur();var a=b.nextElementSibling;if(!a)return;if(cur&&cur!==a){cur.pause();}cur=a;a.currentTime=0;b.classList.add('playing');a.onended=a.onerror=a.onpause=function(){b.classList.remove('playing');};a.play().catch(function(){b.classList.remove('playing');});};});})();</script>'''
+{{#Source}}<div class="source">{{Source}}</div>{{/Source}}</div><script>(function(){function play(b){b.blur();var a=b.nextElementSibling;if(!a)return;if(window._ezExCur&&window._ezExCur!==a){window._ezExCur.pause();}window._ezExCur=a;a.currentTime=0;b.classList.add('playing');var done=function(){b.classList.remove('playing');if(window._ezExCur===a)window._ezExCur=null;};a.onended=a.onerror=a.onpause=done;a.play().catch(done);}document.querySelectorAll('.ex-play').forEach(function(b){b.title='点击或按 G 朗读例句';b.onmousedown=function(e){e.stopPropagation();};b.onclick=function(e){e.stopPropagation();play(b);};});if(window._ezExKey)document.removeEventListener('keydown',window._ezExKey);window._ezExKey=function(e){if(e.metaKey||e.ctrlKey||e.altKey||e.isComposing||e.repeat)return;if(e.key!=='g'&&e.key!=='G')return;var t=e.target;if(t&&(t.isContentEditable||/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)))return;var b=document.querySelector('.ex-play');if(!b)return;e.preventDefault();b.click();};document.addEventListener('keydown',window._ezExKey);})();</script>'''
 # Render FRONT explicitly instead of {{FrontSide}} so Show Answer replays the word audio once (and never plays example audio).
 BACK = FRONT + DETAILS
 # Generated only for notes whose Listen field holds audio (core-frequency words).
@@ -781,7 +781,7 @@ def embed_example_audio(example_html, filename):
     if not example_html or not filename:
         return example_html
     safe = html.escape(filename, quote=True)
-    controls = (f'<span role="button" tabindex="0" class="ex-play" aria-label="朗读例句" title="点击朗读例句">'
+    controls = (f'<span role="button" tabindex="0" class="ex-play" aria-label="朗读例句" title="点击或按 G 朗读例句">'
                 f'{EX_PLAY_SVG}</span><audio preload="none" src="{safe}"></audio>')
     if '<span class="ex-text">' in example_html:
         return re.sub(

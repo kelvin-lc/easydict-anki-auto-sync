@@ -579,6 +579,15 @@ class CardTemplateTests(unittest.TestCase):
         self.assertIn('BetterExample', sync.RICH_FIELDS)
         # Contrast sits above CoreGloss so leech warnings stand out first.
         self.assertLess(sync.DETAILS.index('{{Contrast}}'), sync.DETAILS.index('{{CoreGloss}}'))
+        # G shortcut triggers live .ex-play without stacking listeners across cards.
+        self.assertIn("removeEventListener('keydown',window._ezExKey)", sync.DETAILS)
+        self.assertIn("addEventListener('keydown',window._ezExKey)", sync.DETAILS)
+        self.assertIn("e.key!=='g'&&e.key!=='G'", sync.DETAILS)
+        self.assertIn("document.querySelector('.ex-play')", sync.DETAILS)
+        self.assertIn('点击或按 G 朗读例句', sync.DETAILS)
+        # Word-list back template inherits DETAILS, so Oxford 3000 gets G too.
+        wl = sync.wordlist_templates(['Word', 'Meaning', 'Audio'])
+        self.assertIn("addEventListener('keydown',window._ezExKey)", wl['Back'])
 
     def test_parse_memory_v7_builds_gloss_collocations_and_example(self):
         payload = ('{"lemma": "rigorous", "core_zh": "严密的；严格的", "core_en": "very careful and strict",'
